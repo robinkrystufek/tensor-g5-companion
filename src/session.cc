@@ -1,4 +1,4 @@
-// Text-only recovered A executor. All native programs and CPU assets are
+// Text-only Tensor G5 executor. All native programs and CPU assets are
 // addressed inside the same immutable LiteRT-LM file.
 #define FORGE_G5_RESIDENT_LIBRARY
 #include "resident_w8.cc"
@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <limits>
 #include "request.h"
+#include "prompt_prefix.h"
 #include <sstream>
 #include <csignal>
 #include <numeric>
@@ -271,17 +272,19 @@ struct Request : RequestOptions { Ids ids; };
 
 #include "global_cache_probe.inc"
 
-void request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Features& features,const Request& req,
-             Graph* short_graph, GenerationObserver* observer = nullptr, Graph* mid_graph = nullptr) {
+GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Features& features,const Request& req,
+                      Graph* short_graph, GenerationObserver* observer = nullptr, Graph* mid_graph = nullptr,
+                      int prefilled = 0, bool retain_history = false) {
     const auto start=Clock::now();
-    decode.clear_history();
     int end=static_cast<int>(req.ids.size())-1;
+    if (prefilled < 0 || prefilled > end) throw std::runtime_error("invalid prefilled prompt length");
+    if (prefilled == 0) decode.clear_history();
     int64_t aux=0,native_wait=0,commit=0;
     const int width = req.prefill_width;
     Graph& prefill = width == 8 ? decode : pre;
-    for(int pos=0;pos<end;pos+=width) {
+    for (int pos = prefilled; pos < end;) {
         if (observer) observer->checkpoint();
-        int valid=std::min(width,end-pos);
+        int valid=std::min(width-pos%width,end-pos);
         Ids ids(req.ids.begin()+pos,req.ids.begin()+pos+valid);
         ids.resize(width,ids.back());
         auto a=Clock::now();
@@ -291,13 +294,15 @@ void request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Features& featur
         auto b=Clock::now();
         prefill.commit(pos,valid,kCapacity,width);
         commit+=micros(b);
+        pos+=valid;
     }
     auto prepared=micros(start);
-    std::cout<<"PREFILL label="<<req.label<<" rows="<<end<<" width="<<width<<" native_us="<<native_wait
+    std::cout<<"PREFILL label="<<req.label<<" rows="<<end<<" width="<<width<<" reused_rows="<<prefilled
+             <<" native_us="<<native_wait
              <<" aux_us="<<aux<<" commit_us="<<commit<<" total_us="<<prepared<<'\n';
-    if (std::getenv("FORGE_PROBE_GLOBAL_UINT4")) {
+    if (!observer && std::getenv("FORGE_PROBE_GLOBAL_UINT4")) {
         global_probe(api, decode, features, end, req.ids.back());
-        return;
+        return {end, req.ids.back()};
     }
     if(req.evidence!="-") {
         decode.dump(req.evidence+"/seed");
@@ -313,8 +318,9 @@ void request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Features& featur
         std::cout << "ROUTE label=" << req.label << " capacity=" << compact_capacity
                   << " setup_us=" << micros(decode_begin) << '\n';
     }
-    generate(api,decode,assistant,features,"",end,req.ids.back(),req.depth,req.limit,{1,50,106},nullptr,kCapacity,true,
-             bucket ? &*bucket : nullptr, observer);
+    const auto generated = generate(api,decode,assistant,features,"",end,req.ids.back(),req.depth,req.limit,
+                                    {1,50,106},nullptr,kCapacity,true,bucket ? &*bucket : nullptr,
+                                    observer,retain_history);
     auto decoded=micros(decode_begin);
     struct rusage usage{};
     getrusage(RUSAGE_SELF,&usage);
@@ -322,6 +328,7 @@ void request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Features& featur
              <<" prefill_us="<<prepared<<" decode_with_evidence_us="<<decoded
              <<" available_after_kib="<<proc_kib("/proc/meminfo", "MemAvailable:")
              <<" process_pss_kib="<<proc_kib("/proc/self/smaps_rollup", "Pss:")<<std::endl;
+    return generated;
 }
 }
 
@@ -432,8 +439,10 @@ int main(int argc,char** argv) {
                                  <<" available_before_kib="<<available_before
                                  <<" available_loaded_kib="<<proc_kib("/proc/meminfo", "MemAvailable:")
                                  <<" process_pss_kib="<<proc_kib("/proc/self/smaps_rollup", "Pss:")<<std::endl;
-                        if (chat) chat_loop(package, replies, interactive, [&](const Request& r, GenerationObserver& observer) {
-                            request(api,pre,target,assistant,features,r,compact,&observer,mid_graph.get());
+                        if (chat) chat_loop(package, replies, interactive, [&](const Request& r, GenerationObserver& observer,
+                                                                                int prefilled, bool retain_history) {
+                            return request(api,pre,target,assistant,features,r,compact,&observer,mid_graph.get(),
+                                           prefilled,retain_history);
                         });
                         else for (const auto& r : requests) {
                             GenerationObserver* observer = nullptr;

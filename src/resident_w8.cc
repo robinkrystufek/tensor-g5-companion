@@ -575,11 +575,17 @@ struct GenerationObserver {
 };
 #include "resident_draft_depth.h"
 
+struct GenerationEnd {
+    int committed;
+    int pending;
+};
+
 template <class Features>
-void generate(Api& api, Graph& full_target, Graph& assistant, Features& support, const std::string& seed,
+GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features& support, const std::string& seed,
               int position, int token, int depth, int limit, const Set& stop,
               const ClusterHead* cluster = nullptr, int capacity = kContext, bool history_ready = false,
-              ShortBucket* bucket = nullptr, GenerationObserver* observer = nullptr) {
+              ShortBucket* bucket = nullptr, GenerationObserver* observer = nullptr,
+              bool retain_history = false) {
     if (position < 1 || position >= capacity || token < 0 || token >= kVocab)
         throw std::runtime_error("invalid last prompt token");
     const bool full_output_budget = capacity != kContext || limit == capacity - position - 1;
@@ -598,6 +604,7 @@ void generate(Api& api, Graph& full_target, Graph& assistant, Features& support,
         target.commit(position, count, active_capacity(), kWidth, activation, timing);
         if (bucket) bucket->accepted(full_target, position, count);
     };
+    if (observer) observer->checkpoint();
     const auto cold = Clock::now();
     auto& cold_target = run_target(position, 1);
     support.target(cold_target, position, Ids(kWidth, token), 1, active_capacity());
@@ -727,10 +734,9 @@ void generate(Api& api, Graph& full_target, Graph& assistant, Features& support,
     std::cout << "COMPLETE emitted=" << emitted << " next_position=" << position
               << " terminal=" << terminal
               << '\n';
-    if (const char* path = std::getenv("FORGE_STATE_DIR")) {
-        if (bucket) bucket->finish(full_target);
-        full_target.dump(path);
-    }
+    const char* state_path = std::getenv("FORGE_STATE_DIR");
+    if (bucket && (retain_history || state_path)) bucket->finish(full_target);
+    if (state_path) full_target.dump(state_path);
     auto& target = full_target;
     if (std::getenv("FORGE_VALIDATE_TAIL")) {
         if (capacity != kContext) throw std::runtime_error("The existing tail witness requires the 640 fixture");
@@ -753,6 +759,7 @@ void generate(Api& api, Graph& full_target, Graph& assistant, Features& support,
                   << " active_equal=" << equal
                   << " state_preserved=" << (before_dummy && target.snapshot() == prior) << '\n';
     }
+    return {position, token};
 }
 
 void oracle(Api& api, Graph& target, Support& support, const std::string& seed,

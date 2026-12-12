@@ -35,3 +35,13 @@ printf '%s\n' '{"text":"What causes rain?","max_tokens":24,"stream":true}' '{"cl
 ```
 
 Read the `ready` event before sending a request interactively. A turn emits `started`, optional cumulative `partial` events and one `response`. Use `depth: 0` for ordinary target decoding or `return_ids: true` for the prompt and generated token IDs. Request `{"reset":true}` to clear the retained turns. Diagnostics use stderr.
+
+## Verify prefix reuse
+
+Set `FORGE_CHAT_PREFIX_REUSE=1` on the phone's companion process to retain exact committed prompt rows across turns. The default replays the full rendered prompt. A warm response reports the reused count as `cached_prompt_tokens`. The native prefill diagnostic reports the same count as `reused_rows`.
+
+The two-turn smoke test enables reuse, checks that the first turn is cold, and requires the warm turn to reuse rows and return `topaz`.
+
+```sh
+python3 examples/prefix_smoke.py "$device_dir" --serial "$serial"
+```

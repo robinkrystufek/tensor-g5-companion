@@ -12,6 +12,9 @@ struct ChatOutput final : GenerationObserver {
     Clock::time_point start = Clock::now();
     int64_t first_us = 0;
     std::function<void(const Ids&)> preview;
+#ifdef FORGE_G5_SCORE_WITNESS
+    std::string witness_dir;
+#endif
     void checkpoint() override { if (chat_interrupted) throw ChatCancelled{}; }
     void generated(const Ids& ids) override {
         checkpoint();
@@ -20,6 +23,16 @@ struct ChatOutput final : GenerationObserver {
         if (preview) preview(tokens);
     }
     void initial_logits(Graph& graph) override {
+#ifdef FORGE_G5_SCORE_WITNESS
+        if (!witness_dir.empty()) {
+            for (const auto* name : {"logits", "activations"}) {
+                Mapping view(graph.get(name), false);
+                size_t size = (std::string(name) == "logits" ? kVocab : kHidden) * sizeof(float);
+                std::ofstream file(witness_dir + "/" + name + ".f32", std::ios::binary);
+                if (!file.write(view.data, size)) throw std::runtime_error("cannot write chat score witness");
+            }
+        }
+#endif
         if (!score) return;
         Mapping view(graph.get("logits"),false);
         const auto* value = reinterpret_cast<const float*>(view.data);
@@ -63,6 +76,13 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
     if (!status.ok() || tokenizer.GetPieceSize() != kVocab || tokenizer.bos_id() != 2)
         throw std::runtime_error("incompatible SentencePiece model");
     Json history = Json::array();
+    PromptPrefix prefix;
+    const char* reuse_option = std::getenv("FORGE_CHAT_PREFIX_REUSE");
+    const bool reuse_prefix = reuse_option && std::string(reuse_option) == "1";
+#ifdef FORGE_G5_SCORE_WITNESS
+    const char* witness_root = std::getenv("FORGE_CHAT_WITNESS_DIR");
+    int witness_index = 0;
+#endif
     std::string printed;
     auto emit = [&](const Json& result) {
         if (!interactive) { replies << result.dump() << std::endl; return; }
@@ -108,7 +128,12 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
                               q.contains("reset") + q.contains("close");
             if (modes != 1) throw std::invalid_argument("choose one of text, messages, continue, reset or close");
             if (q.contains("close")) { emit({{"event","closed"}}); break; }
-            if (q.contains("reset")) { history = Json::array(); emit({{"event","reset"}}); continue; }
+            if (q.contains("reset")) {
+                history = Json::array();
+                prefix.clear();
+                emit({{"event","reset"}});
+                continue;
+            }
             req.depth = q.value("depth",3);
             req.limit = q.value("max_tokens",512);
             return_ids = q.value("return_ids",false);
@@ -147,12 +172,27 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
             if (req.ids.size() < 2 || req.ids.size() > kCapacity)
                 throw std::invalid_argument("prompt must contain between 2 and 4096 tokens including BOS");
         } catch (const std::exception& e) {
+            prefix.clear();
             emit({{"event","error"},{"message",e.what()}});
             continue;
         }
+        const int reused = prefix.reusable(req.ids);
+        // Any hardware mutation can leave a partial turn if cancelled. Publish
+        // the new prefix only after the request and text decoding succeed.
+        prefix.clear();
+#ifdef FORGE_G5_SCORE_WITNESS
+        if (witness_root) {
+            out.witness_dir = std::string(witness_root) + "/" + std::to_string(witness_index++);
+            req.evidence = out.witness_dir;
+            if (mkdir(out.witness_dir.c_str(), 0700) || mkdir((out.witness_dir + "/seed").c_str(), 0700) ||
+                mkdir((out.witness_dir + "/end").c_str(), 0700))
+                throw std::runtime_error("cannot create chat witness directories");
+        }
+#endif
         emit({{"event","started"},{"prompt_tokens",req.ids.size()}});
+        GenerationEnd generated{};
         try {
-            run(req,out);
+            generated = run(req,out,reused,reuse_prefix);
             out.checkpoint();
         } catch (const ChatCancelled&) {
             emit({{"event","cancelled"}});
@@ -164,14 +204,15 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
         std::string text;
         status = tokenizer.Decode(visible,&text);
         if (!status.ok()) throw std::runtime_error("SentencePiece decoding failed");
+        if (reuse_prefix) prefix.publish(req.ids, out.tokens, generated.committed, generated.pending);
         if (!continuation) {
             messages.push_back({{"role","assistant"},{"content",text}});
             history = std::move(messages);
         }
-        const bool capacity = req.ids.size()-1 + out.tokens.size() == kCapacity;
+        const bool capacity = generated.committed == kCapacity;
         Json result = {{"event","response"},{"text",text},{"prompt_tokens",req.ids.size()},
                        {"output_tokens",visible.size()},{"stop",stopped ? "eos" : capacity ? "context" : "limit"},
-                       {"ttft_us",out.first_us},{"total_us",micros(out.start)}};
+                       {"ttft_us",out.first_us},{"total_us",micros(out.start)},{"cached_prompt_tokens",reused}};
         if (return_ids) { result["prompt_ids"] = req.ids; result["token_ids"] = out.tokens; }
         if (out.score) result["next_logprobs"] = std::move(out.next);
         emit(result);
