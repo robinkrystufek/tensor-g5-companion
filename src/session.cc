@@ -1,0 +1,478 @@
+// Text-only recovered A executor. All native programs and CPU assets are
+// addressed inside the same immutable LiteRT-LM file.
+#define FORGE_G5_RESIDENT_LIBRARY
+#include "resident_w8.cc"
+#include "schema/core/litertlm_header_schema_generated.h"
+#include "tensorflow/lite/schema/schema_generated.h"
+#include "flatbuffers/flexbuffers.h"
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <limits>
+#include "request.h"
+#include <sstream>
+#include <csignal>
+#include <numeric>
+#include "runtime/components/prompt_template.h"
+#include "runtime/proto/llm_metadata.pb.h"
+#include "sentencepiece_processor.h"
+
+namespace {
+constexpr int kCapacity = 4096;
+struct Section {
+    const uint8_t* bytes;
+    size_t size, offset;
+    const tflite::Model* model() const { return tflite::GetModel(bytes); }
+};
+
+struct Package {
+    int fd;
+    uint8_t* data;
+    size_t size;
+    std::map<std::string, Section> parts;
+    explicit Package(const char* path) : fd(open(path, O_RDONLY | O_CLOEXEC)) {
+        struct stat st{};
+        if (fd < 0 || fstat(fd, &st) || st.st_size < 16384) throw std::runtime_error("open model package");
+        size = st.st_size;
+        data = static_cast<uint8_t*>(mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0));
+        if (data == MAP_FAILED || memcmp(data, "LITERTLM", 8)) throw std::runtime_error("invalid model package");
+        uint64_t end;
+        memcpy(&end, data+24, sizeof(end));
+        if (end <= 32 || end > 16384) throw std::runtime_error("invalid LiteRT-LM header size");
+        flatbuffers::Verifier verifier(data+32, end-32);
+        if (!litert::lm::schema::VerifyLiteRTLMMetaDataBuffer(verifier)) throw std::runtime_error("invalid section table");
+        auto* header = litert::lm::schema::GetLiteRTLMMetaData(data+32);
+        for (auto* item : *header->section_metadata()->objects()) {
+            size_t a = item->begin_offset(), b = item->end_offset();
+            if (a < end || a >= b || b > size || a % 16384) throw std::runtime_error("invalid package extent");
+            end = b;
+            const auto type = item->data_type();
+            if (type == litert::lm::schema::AnySectionDataType_SP_Tokenizer ||
+                type == litert::lm::schema::AnySectionDataType_LlmMetadataProto) {
+                const char* key = type == litert::lm::schema::AnySectionDataType_SP_Tokenizer ? "sp" : "metadata";
+                if (!parts.emplace(key, Section{data+a,b-a,a}).second) throw std::runtime_error("duplicate text section");
+            }
+            if (!item->items()) continue;
+            for (auto* key : *item->items()) if (key->key()->str() == "model_type") {
+                auto* name = key->value_as_StringValue();
+                if (!name || !parts.emplace(name->value()->str(), Section{data+a,b-a,a}).second)
+                    throw std::runtime_error("invalid model role");
+            }
+        }
+    }
+    const Section& get(const char* role) const { return parts.at(std::string("tf_lite_")+role); }
+    ~Package() { munmap(data,size); close(fd); }
+};
+
+Graph native(const Package& package, const char* role, const char* sig_name) {
+    auto& section = package.get(role);
+    auto* model = section.model();
+    const tflite::SignatureDef* sig = nullptr;
+    for (auto* s : *model->signature_defs())
+        if (s->signature_key()->str() == sig_name || (!*sig_name && model->signature_defs()->size() == 1)) sig = s;
+    if (!sig) throw std::runtime_error(std::string("missing native signature ")+sig_name);
+    auto* sub = model->subgraphs()->Get(sig->subgraph_index());
+    Plan plan;
+    std::map<std::string,int> ports;
+    auto named = [&](const auto* names, Ids& ids) {
+        for (auto* binding : *names) {
+            if (!ports.emplace(binding->name()->str(),binding->tensor_index()).second)
+                throw std::runtime_error("repeated native port");
+            ids.push_back(binding->tensor_index());
+        }
+    };
+    named(sig->inputs(),plan.in);
+    named(sig->outputs(),plan.out);
+    for (size_t i=0; i<sub->tensors()->size(); ++i) {
+        auto* t = sub->tensors()->Get(i);
+        size_t bytes = t->type()==tflite::TensorType_INT8 ? 1 : 4;
+        if (t->type()!=tflite::TensorType_INT8 && t->type()!=tflite::TensorType_FLOAT32 &&
+                t->type()!=tflite::TensorType_INT32) throw std::runtime_error("unsupported native edge type");
+        for (int dim : *t->shape()) {
+            if (dim<=0 || bytes>std::numeric_limits<uint32_t>::max()/dim) throw std::runtime_error("invalid edge size");
+            bytes*=dim;
+        }
+        plan.edges.emplace(i,Edge{static_cast<int>(t->type()),bytes});
+    }
+    for (auto* op : *sub->operators()) {
+        auto* code = model->operator_codes()->Get(op->opcode_index());
+        if (!code->custom_code() || code->custom_code()->str()!="DISPATCH_OP") throw std::runtime_error("unexpected CPU target op");
+        auto* raw=op->custom_options();
+        auto d=flexbuffers::GetRoot(raw->data(),raw->size()).AsMap();
+        auto offset=d["bytecode_offset"].AsUInt64(), bytes=d["bytecode_size"].AsUInt64();
+        if (!bytes || offset>section.size || bytes>section.size-offset) throw std::runtime_error("native span exceeds section");
+        plan.nodes.push_back({section.offset+offset,bytes,d["name"].AsString().str(),
+                              Ids(op->inputs()->begin(),op->inputs()->end()),Ids(op->outputs()->begin(),op->outputs()->end())});
+    }
+    return Graph(std::move(plan),std::move(ports),package.fd);
+}
+
+// The pinned INT2 tables already contain two's-complement codes and one
+// scale per token per slab. Both original FP32 multiplies remain in order.
+struct Lookup {
+    struct Slab {const uint8_t* codes; const float* scales;};
+    std::vector<Slab> slabs;
+    int width;
+    float multiplier=0;
+    Lookup(const Section& section,int n,int row_width) : width(row_width) {
+        auto* m=section.model();
+        auto* graph=m->subgraphs()->Get(0);
+        for (auto* op : *graph->operators()) {
+            auto code=m->operator_codes()->Get(op->opcode_index())->builtin_code();
+            if (code==tflite::BuiltinOperator_EMBEDDING_LOOKUP) {
+                auto* t=graph->tensors()->Get(op->inputs()->Get(1));
+                auto* b=m->buffers()->Get(t->buffer());
+                if (int(t->type())!=19 || t->shape()->size()!=2 || t->shape()->Get(0)!=kVocab ||
+                    t->shape()->Get(1)!=width || b->size()!=uint64_t(kVocab)*width/4 ||
+                    b->offset()>section.size || b->size()>section.size-b->offset() ||
+                    !t->quantization() || t->quantization()->scale()->size()!=kVocab)
+                    throw std::runtime_error("unexpected packed INT2 table");
+                slabs.push_back({section.bytes+b->offset(),t->quantization()->scale()->data()});
+            } else if (code==tflite::BuiltinOperator_MUL) {
+                for (int i : *op->inputs()) {
+                    auto* t=graph->tensors()->Get(i);
+                    auto* b=m->buffers()->Get(t->buffer());
+                    if (t->type()==tflite::TensorType_FLOAT32 && b->data() && b->data()->size()==4)
+                        memcpy(&multiplier,b->data()->data(),4);
+                }
+            }
+        }
+        if (int(slabs.size())!=n || !std::isfinite(multiplier) || multiplier<=0) throw std::runtime_error("missing table parameters");
+    }
+    void fill(const Ids& ids,float* dest) const {
+        constexpr int code[] = {0,1,-2,-1};
+        size_t row = slabs.size()*width;
+        for (size_t i=0;i<ids.size();++i) {
+            int id=ids[i];
+            if (id<0 || id>=kVocab) throw std::runtime_error("out-of-range lookup ID");
+            auto* out=dest+i*row;
+            if (i && id==ids[i-1]) {memcpy(out,out-row,row*sizeof(float)); continue;}
+            for (auto& slab:slabs) {
+                auto* src=slab.codes+static_cast<size_t>(id)*width/4;
+                float values[4];
+                for (int j=0;j<4;++j) values[j]=(code[j]*slab.scales[id])*multiplier;
+                for (int j=0;j<width/4;++j) {
+                    uint8_t x=src[j];
+                    *out++=values[x&3]; *out++=values[(x>>2)&3]; *out++=values[(x>>4)&3]; *out++=values[x>>6];
+                }
+            }
+        }
+    }
+};
+
+struct Features {
+    Lookup embed,ple;
+    CpuModel aux,mtp;
+    explicit Features(const Package& pkg)
+        :embed(pkg.get("embedder"),1,kHidden),ple(pkg.get("per_layer_embedder"),42,256),
+         aux("aux",pkg.get("aux").bytes,pkg.get("aux").size),
+         mtp("mtp_aux",pkg.get("mtp_aux").bytes,pkg.get("mtp_aux").size) {}
+    void tables(Graph& graph,const char* port,const Lookup& lookup,const Ids& ids) {
+        auto& edge=graph.get(port);
+        if (edge.size!=ids.size()*lookup.width*lookup.slabs.size()*sizeof(float)) throw std::runtime_error("feature shape");
+        Mapping dest(edge,true);
+        lookup.fill(ids,reinterpret_cast<float*>(dest.data));
+    }
+    void target(Graph& graph,int pos,const Ids& ids,int valid,int capacity=kCapacity) {
+        const int width=static_cast<int>(ids.size());
+        if ((width!=8 && width!=128) || pos<0 || valid<=0 || valid>width || pos>capacity-valid)
+            throw std::runtime_error("invalid target request");
+        tables(graph,"embeddings",embed,ids);
+        tables(graph,"per_layer_embeddings",ple,ids);
+        const int group=width==128 ? 128:4;
+        std::vector<int> positions(group);
+        for (int i=0;i<width;i+=group) {
+            for (int j=0;j<group;++j) positions[j]=std::min(capacity-1,pos+i+j);
+            auto* rope=aux.run(width==128 ? "prefill_rope_128":"verify_rope",
+                               {{"input_pos",{positions.data(),positions.size()*sizeof(int)}}});
+            for (auto key:{"pos_emb_cos","pos_emb_sin","pos_emb_local_cos","pos_emb_local_sin"}) {
+                auto* tensor=output(rope,key);
+                auto bytes=TfLiteTensorByteSize(tensor);
+                if (bytes*(width/group)!=graph.get(key).size) throw std::runtime_error("wrong RoPE shape");
+                graph.write(key,TfLiteTensorData(tensor),bytes,(i/group)*bytes);
+            }
+        }
+        for (bool local:{true,false}) {
+            auto& edge=graph.get(local?"mask_local":"mask_global");
+            if(edge.size!=size_t(width)*capacity*sizeof(float)) throw std::runtime_error("wrong mask shape");
+            Mapping dest(edge,true);
+            float* mask=reinterpret_cast<float*>(dest.data);
+            for(int i=0;i<width;++i,mask+=capacity) {
+                int last=pos+std::min(i,valid-1), first=local?std::max(0,last-511):0;
+                std::fill(mask,mask+first,kMasked);
+                std::fill(mask+first,mask+last+1,0.f);
+                std::fill(mask+last+1,mask+capacity,kMasked);
+            }
+        }
+        const int key[]{0,0,pos,0}, value[]{0,0,0,pos};
+        graph.write("cache_position_k",key,sizeof(key));
+        graph.write("cache_position_v",value,sizeof(value));
+    }
+    void assistant_aux(Graph& graph,int pos,int capacity) {
+        for (auto signature : {std::string("rope"),"mask_cache_"+std::to_string(capacity)}) {
+            auto* r=mtp.run(signature,{{signature=="rope"?"input_pos":"time_step",{&pos,sizeof(pos)}}});
+            for(size_t i=0;i<TfLiteSignatureRunnerGetOutputCount(r);++i) {
+                auto* name=TfLiteSignatureRunnerGetOutputName(r,i);
+                auto* t=output(r,name);
+                if (TfLiteTensorByteSize(t)!=graph.get(name).size) throw std::runtime_error("assistant feature shape");
+                graph.write(name,TfLiteTensorData(t),TfLiteTensorByteSize(t));
+            }
+        }
+    }
+    void assistant_embed(Graph& graph,int token,const std::vector<float>& hidden) {
+        auto& edge=graph.get("activations");
+        if(edge.size!=2*kHidden*sizeof(float) || hidden.size()!=kHidden) throw std::runtime_error("assistant hidden shape");
+        Mapping dest(edge,true);
+        embed.fill(Ids{token},reinterpret_cast<float*>(dest.data));
+        memcpy(dest.data+kHidden*sizeof(float),hidden.data(),kHidden*sizeof(float));
+    }
+};
+
+void add_write_only(Graph& prefill,Graph& target) {
+    for (auto* name:{"kv_cache_k_23","kv_cache_v_23"}) {
+        if (prefill.ports.count(name)) continue;
+        int id=prefill.plan.edges.rbegin()->first+1;
+        prefill.plan.edges.emplace(id,target.get(name));
+        prefill.ports.emplace(name,id);
+        prefill.alias.insert(id);
+    }
+}
+
+int64_t proc_kib(const char* path, const std::string& field) {
+    std::ifstream input(path);
+    for (std::string line; std::getline(input, line);) {
+        std::istringstream row(line);
+        std::string key, unit;
+        int64_t amount;
+        if (row >> key >> amount >> unit && key == field && unit == "kB") return amount;
+    }
+    return -1;
+}
+
+size_t hardware_buffer_bytes(const std::vector<Graph*>& graphs) {
+    std::set<AHardwareBuffer*> seen;
+    size_t bytes = 0;
+    for (Graph* graph : graphs) {
+        if (!graph) continue;
+        for (const auto& entry : graph->plan.edges) {
+            auto* buffer = entry.second.buffer;
+            if (!buffer || !seen.insert(buffer).second) continue;
+            AHardwareBuffer_Desc desc{};
+            AHardwareBuffer_describe(buffer, &desc);
+            if (desc.format != AHARDWAREBUFFER_FORMAT_BLOB || desc.height != 1 || desc.layers != 1)
+                throw std::runtime_error("Unexpected hardware buffer allocation geometry");
+            bytes += desc.width;
+        }
+    }
+    return bytes;
+}
+
+struct Request : RequestOptions { Ids ids; };
+
+#include "global_cache_probe.inc"
+
+void request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Features& features,const Request& req,
+             Graph* short_graph, GenerationObserver* observer = nullptr, Graph* mid_graph = nullptr) {
+    const auto start=Clock::now();
+    decode.clear_history();
+    int end=static_cast<int>(req.ids.size())-1;
+    int64_t aux=0,native_wait=0,commit=0;
+    const int width = req.prefill_width;
+    Graph& prefill = width == 8 ? decode : pre;
+    for(int pos=0;pos<end;pos+=width) {
+        if (observer) observer->checkpoint();
+        int valid=std::min(width,end-pos);
+        Ids ids(req.ids.begin()+pos,req.ids.begin()+pos+valid);
+        ids.resize(width,ids.back());
+        auto a=Clock::now();
+        features.target(prefill,pos,ids,valid,kCapacity);
+        aux+=micros(a);
+        native_wait+=prefill.run(api);
+        auto b=Clock::now();
+        prefill.commit(pos,valid,kCapacity,width);
+        commit+=micros(b);
+    }
+    auto prepared=micros(start);
+    std::cout<<"PREFILL label="<<req.label<<" rows="<<end<<" width="<<width<<" native_us="<<native_wait
+             <<" aux_us="<<aux<<" commit_us="<<commit<<" total_us="<<prepared<<'\n';
+    if (std::getenv("FORGE_PROBE_GLOBAL_UINT4")) {
+        global_probe(api, decode, features, end, req.ids.back());
+        return;
+    }
+    if(req.evidence!="-") {
+        decode.dump(req.evidence+"/seed");
+        setenv("FORGE_STATE_DIR",(req.evidence+"/end").c_str(),1);
+    } else unsetenv("FORGE_STATE_DIR");
+    auto decode_begin=Clock::now();
+    std::optional<ShortBucket> bucket;
+    const bool use_short = short_graph && end < ShortBucket::short_capacity;
+    auto* compact = use_short ? short_graph : mid_graph;
+    const int compact_capacity = use_short ? ShortBucket::short_capacity : ShortBucket::mid_capacity;
+    if (compact && req.use_short && end < compact_capacity) {
+        bucket.emplace(*compact, decode, end, req.depth > 0, compact_capacity);
+        std::cout << "ROUTE label=" << req.label << " capacity=" << compact_capacity
+                  << " setup_us=" << micros(decode_begin) << '\n';
+    }
+    generate(api,decode,assistant,features,"",end,req.ids.back(),req.depth,req.limit,{1,50,106},nullptr,kCapacity,true,
+             bucket ? &*bucket : nullptr, observer);
+    auto decoded=micros(decode_begin);
+    struct rusage usage{};
+    getrusage(RUSAGE_SELF,&usage);
+    std::cout<<"SESSION label="<<req.label<<" depth="<<req.depth<<" process_peak_rss_kib="<<usage.ru_maxrss
+             <<" prefill_us="<<prepared<<" decode_with_evidence_us="<<decoded
+             <<" available_after_kib="<<proc_kib("/proc/meminfo", "MemAvailable:")
+             <<" process_pss_kib="<<proc_kib("/proc/self/smaps_rollup", "Pss:")<<std::endl;
+}
+}
+
+#include "chat.inc"
+
+#ifdef FORGE_G5_SCORE_WITNESS
+namespace {
+struct ScoreWitness final : GenerationObserver {
+    const std::string& label;
+    explicit ScoreWitness(const std::string& label) : label(label) {
+        if (label.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+            != std::string::npos)
+            throw std::runtime_error("invalid score witness label");
+    }
+    void checkpoint() override {}
+    void generated(const Ids&) override {}
+    void initial_logits(Graph& graph) override {
+        save_row(graph, "activations", kHidden);
+        save_row(graph, "logits", kVocab);
+    }
+    void save_row(Graph& graph, const std::string& name, size_t count) {
+        std::vector<float> row(count);
+        graph.read(name, row.data(), row.size() * sizeof(float));
+        std::ofstream stream(label + "." + name + ".f32", std::ios::binary);
+        if (!stream.write(reinterpret_cast<const char*>(row.data()), row.size() * sizeof(float)))
+            throw std::runtime_error("cannot write score witness");
+    }
+};
+}
+#endif
+
+#ifndef FORGE_G5_SESSION_LIBRARY
+int main(int argc,char** argv) {
+    try {
+        if(argc!=3) throw std::runtime_error("usage: gemma-g5 MODEL.litertlm --interactive|--chat|REQUESTS.tsv");
+        const bool interactive = std::string(argv[2]) == "--interactive";
+        const bool chat = interactive || std::string(argv[2]) == "--chat";
+        std::ostream replies(std::cout.rdbuf());
+        if (chat) {
+            std::cout.rdbuf(std::cerr.rdbuf());
+            setenv("FORGE_GREEDY_VECTOR","1",0);
+            setenv("FORGE_G5_PERFORMANCE_MODE","5",0);
+        }
+        std::ifstream input;
+        if (!chat) input.open(argv[2]);
+        std::vector<Request> requests;
+        for (std::string line; std::getline(input, line);) {
+            Request req;
+            if (!parse_request(line, req)) continue;
+            std::ifstream prompt(req.prompt_file);
+            for (int id; prompt >> id;) {
+                if (id < 0 || id >= kVocab) throw std::runtime_error("bad prompt token");
+                req.ids.push_back(id);
+            }
+            if (!prompt.eof() || req.ids.size() < 2 || req.ids.size() > kCapacity)
+                throw std::runtime_error("invalid text prompt");
+            requests.push_back(std::move(req));
+        }
+        if(!chat && (!input.eof() || requests.empty())) throw std::runtime_error("invalid request file");
+        input_directory="-";
+        auto start=Clock::now();
+        const auto available_before = proc_kib("/proc/meminfo", "MemAvailable:");
+        Package package(argv[1]);
+        Features features(package);
+        Graph target=native(package,"prefill_decode","verify_cache_4096");
+        Graph pre=native(package,"prefill_decode","prefill_128_cache_4096");
+        Graph assistant=native(package,"mtp_drafter","");
+        std::unique_ptr<Graph> short_graph;
+        const char* sidecar = std::getenv("FORGE_SHORT_W8_GRAPH");
+        bool packaged_short = false;
+        for (auto* signature : *package.get("prefill_decode").model()->signature_defs())
+            if (signature->signature_key()->str() == "verify_cache_1024") packaged_short = true;
+        if ((!sidecar && packaged_short) || (sidecar && std::string(sidecar) == "package"))
+            short_graph.reset(new Graph(native(package, "prefill_decode", "verify_cache_1024")));
+        else if (sidecar && std::string(sidecar) != "off")
+            short_graph = std::make_unique<Graph>(sidecar);
+        std::unique_ptr<Graph> mid_graph;
+        if (const auto* enabled = std::getenv("FORGE_W8_2048"); enabled && std::string(enabled) == "1")
+            mid_graph.reset(new Graph(native(package, "prefill_decode", "verify_cache_2048")));
+        Api api;
+        CALL(api.thrInitialize());
+        auto* ctx=api.thrContextCreate();
+        if(!ctx) throw std::runtime_error("initialize Tensor context");
+        CALL(api.thrVendorSetSystemAttributeStr(ctx,"edgetpu_use_tpu_tachyon","1"));
+        CALL(api.thrVendorSetSystemAttributeStr(ctx,"sq_container_load_method","dmabuf"));
+        const char* override_mode = std::getenv("FORGE_CACHE_ARENAS");
+        const std::string cache_mode = override_mode ? override_mode : "rare";
+        if (cache_mode != "off") {
+            target.setup_cache(api, ctx, cache_mode);
+            if (short_graph) short_graph->setup_cache(api, ctx, cache_mode);
+            if (mid_graph) mid_graph->setup_cache(api, ctx, cache_mode);
+        }
+        ProgramPool pool{api,ctx};
+        run_group(api,ctx,target.plan,target.fd,0,target.plan.nodes.size(),[&](auto* target_job){
+            target.invocation=target_job;
+            pre.share(target);
+            run_group(api,ctx,pre.plan,pre.fd,0,pre.plan.nodes.size(),[&](auto* pre_job){
+                pre.invocation=pre_job;
+                add_write_only(pre,target);
+                assistant.share(target);
+                run_group(api,ctx,assistant.plan,assistant.fd,0,assistant.plan.nodes.size(),[&](auto* draft_job){
+                    assistant.invocation=draft_job;
+                    auto run_requests = [&](Graph* compact) {
+                        std::cout<<"READY load_us="<<micros(start)<<" shared_histories=48"
+                                 <<" cache_mode="<<cache_mode<<" unique_native_containers="<<pool.loaded.size()<<" reused_container_calls="<<pool.hits
+                                 <<" reused_container_span_bytes="<<pool.reused_bytes
+                                 <<" application_ahb_bytes="<<hardware_buffer_bytes({&target,&pre,&assistant,compact,mid_graph.get()})
+                                 <<" available_before_kib="<<available_before
+                                 <<" available_loaded_kib="<<proc_kib("/proc/meminfo", "MemAvailable:")
+                                 <<" process_pss_kib="<<proc_kib("/proc/self/smaps_rollup", "Pss:")<<std::endl;
+                        if (chat) chat_loop(package, replies, interactive, [&](const Request& r, GenerationObserver& observer) {
+                            request(api,pre,target,assistant,features,r,compact,&observer,mid_graph.get());
+                        });
+                        else for (const auto& r : requests) {
+                            GenerationObserver* observer = nullptr;
+#ifdef FORGE_G5_SCORE_WITNESS
+                            ScoreWitness witness(r.label);
+                            observer = &witness;
+#endif
+                            request(api,pre,target,assistant,features,r,compact,observer,mid_graph.get());
+                        }
+                    };
+                    auto with_mid = [&](Graph* compact) {
+                        if (!mid_graph) {
+                            run_requests(compact);
+                            return;
+                        }
+                        run_group(api,ctx,mid_graph->plan,mid_graph->fd,0,mid_graph->plan.nodes.size(),
+                                  [&](auto* mid_job) {
+                            mid_graph->invocation = mid_job;
+                            run_requests(compact);
+                        }, &pool);
+                    };
+                    if (short_graph)
+                        run_group(api,ctx,short_graph->plan,short_graph->fd,0,short_graph->plan.nodes.size(),
+                                  [&](auto* short_job) {
+                            short_graph->invocation = short_job;
+                            with_mid(short_graph.get());
+                        }, &pool);
+                    else with_mid(nullptr);
+                }, &pool);
+            }, &pool);
+        }, &pool);
+        pool.unload();
+        if (mid_graph) mid_graph->dispose(api,ctx);
+        if (short_graph) short_graph->dispose(api,ctx);
+        assistant.dispose(api,ctx);
+        pre.dispose(api,ctx);
+        target.dispose(api,ctx);
+        CALL(api.thrContextDelete(ctx));
+        return 0;
+    } catch(const std::exception& e) { std::cerr<<"FAILED "<<e.what()<<std::endl; return 1; }
+}
+#endif
