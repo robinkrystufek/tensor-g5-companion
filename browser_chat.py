@@ -1,4 +1,5 @@
-#!/usr/bin/env python3\n"""Loopback HTTP adapter for the Android companion's resident JSONL session."""
+#!/usr/bin/env python3
+"""Loopback HTTP adapter for the Android companion's resident JSONL session."""
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
