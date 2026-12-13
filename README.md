@@ -71,3 +71,16 @@ For short follow-ups, `FORGE_RING_INCREMENTAL_SEED=1` can also retain the compac
 For the separate sidecar layout, prepare the original Google model bundle with the SHA-256 given above. Pass `--ordered-kv /path/to/sidecar` to `install_android.py`. It verifies all three caller-supplied files. Add `FORGE_RING_W8_GRAPH=./ring FORGE_RING_W8_ONLY=1` to the phone command for that layout.
 
 To reduce how often a long exchange has to prefill again, add `FORGE_CHAT_ROLL_HEADROOM=1152` to the phone command. It applies only when the next rendered prompt and reply budget would exceed the limit. It can drop several complete old pairs at once. On an eight-turn Pixel panel this reduced total client time from 55.79 to 40.92 seconds, with different intermediate histories. Leave the setting unset to keep the most recent complete turns that fit. [Timing and retained messages](https://github.com/robinkrystufek/Forge-GM-lab/blob/experiment/e4b-g5-compilation-pipeline/docs/research/pr110-envelope/ROLLING-CHAT.md)
+
+
+### Preparing an expected eviction
+
+A client with rolling chat and prefix reuse enabled can send the following JSON message while the user is reading a reply.
+
+```json
+{"prepare":{"evict_turns":1}}
+```
+
+Wait for the `prepared` event, then send the next `text` request normally. Preparation replays the predicted retained history into the existing cache. The visible conversation changes only when the next response succeeds. The reply reports `prepared_prompt_tokens` when its actual eviction count and token prefix match. A miss replays the actual history. During preparation a client can interrupt the resident PID from its `ready` event with `SIGUSR1`, wait for `cancelled`, and send the user's turn.
+
+The ordered local buffers now inherit the default rare CPU-access hint. `FORGE_RING_RARE_LOCAL=0` restores the previous mapping. `FORGE_PREFILL_LOOKAHEAD=1` prepares the next P128 block's input embeddings during the current accelerator call. Multi-block prefill uses an additional 6.5 MiB of temporary host storage. `FORGE_RING_LOOKUP_TAIL=1` experimentally fills spare W8 lanes with a continuation found in the current request after three dense assistant guesses. Both options retain the usual target verification. [Pixel measurements and controls](https://github.com/robinkrystufek/Forge-GM-lab/blob/experiment/e4b-g5-compilation-pipeline/docs/research/pr110-envelope/FULL-PERFORMANCE-BUDGET.md)
