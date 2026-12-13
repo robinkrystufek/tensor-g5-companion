@@ -84,3 +84,15 @@ A client with rolling chat and prefix reuse enabled can send the following JSON 
 Wait for the `prepared` event, then send the next `text` request normally. Preparation replays the predicted retained history into the existing cache. The visible conversation changes only when the next response succeeds. The reply reports `prepared_prompt_tokens` when its actual eviction count and token prefix match. A miss replays the actual history. During preparation a client can interrupt the resident PID from its `ready` event with `SIGUSR1`, wait for `cancelled`, and send the user's turn.
 
 The ordered local buffers now inherit the default rare CPU-access hint. `FORGE_RING_RARE_LOCAL=0` restores the previous mapping. `FORGE_PREFILL_LOOKAHEAD=1` prepares the next P128 block's input embeddings during the current accelerator call. Multi-block prefill uses an additional 6.5 MiB of temporary host storage. `FORGE_RING_LOOKUP_TAIL=1` experimentally fills spare W8 lanes with a continuation found in the current request after three dense assistant guesses. Both options retain the usual target verification. [Pixel measurements and controls](https://github.com/robinkrystufek/Forge-GM-lab/blob/experiment/e4b-g5-compilation-pipeline/docs/research/pr110-envelope/FULL-PERFORMANCE-BUDGET.md)
+
+## Browser chat
+
+From the same host as ADB, use the installed directory printed by the installer:
+
+	python browser_chat.py DEVICE_DIRECTORY --serial YOUR_ADB_SERIAL
+
+Open the loopback address printed in the terminal in a current Chromium-based browser. Use `--adb` for a custom ADB executable and `--port` to change the port. Add `--sidecar` for an installation made with `--ordered-kv`. On a shared phone, run the server and browser interactions within the authorized device reservation. Stop the server with Ctrl+C before releasing the device.
+
+The chat keeps one native process resident and displays streamed text, reply timing, reused prompt tokens, and optionally token IDs. Set the system message, reply budget, stream mode, and ordinary or dense assistant decoding in Settings. Runtime flags expose rolling history, exact prefix reuse, headroom, incremental ring seeding, rare CPU access, P128 lookahead, and lookup-tail verification. Each opt-in is off initially. When rolling and prefix reuse are enabled, **Prepare eviction** sends an explicit prediction for the number of oldest active turns to drop. Flags that affect the process take effect on the next message. The active history is sent again after a restart, a system-message edit, or an import.
+
+**Export JSON** downloads the transcript, active turn count, token IDs if requested, and settings. **Import JSON** restores that format and resumes the active history on the next message. The dashed message cards mark turns already evicted from the native context. **New chat** clears the page conversation. Export before closing or refreshing the page to keep the transcript.

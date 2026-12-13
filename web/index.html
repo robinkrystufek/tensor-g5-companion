@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tensor G5 Chat</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header><h1>Tensor G5 Chat</h1><button id="new" type="button">New chat</button></header>
+<main>
+<aside>
+  <details open><summary>Settings</summary>
+    <label>System message<textarea id="system" rows="3"></textarea></label>
+    <label>Max reply tokens<input id="limit" type="number" min="1" max="4096" value="128"></label>
+    <label>Decoding<select id="depth"><option value="3">Dense assistant · 3</option><option value="0">Ordinary · 0</option></select></label>
+    <label><input id="stream" type="checkbox" checked> Stream replies</label>
+    <label><input id="ids" type="checkbox"> Include token IDs</label>
+  </details>
+  <details id="runtime"><summary>Runtime flags</summary>
+    <p>Changing a flag restarts the device session and restores the active history on your next message.</p>
+    <label><input data-flag="FORGE_CHAT_ROLLING" type="checkbox"> Rolling context</label>
+    <label><input data-flag="FORGE_CHAT_PREFIX_REUSE" type="checkbox"> Prefix reuse</label>
+    <label>Roll headroom<input data-flag="FORGE_CHAT_ROLL_HEADROOM" type="number" min="0" max="4096" value="0"></label>
+    <label><input data-flag="FORGE_RING_INCREMENTAL_SEED" type="checkbox"> Incremental ring seed</label>
+    <label><input data-flag="FORGE_RING_RARE_LOCAL" type="checkbox" checked> Rare local CPU access</label>
+    <label><input data-flag="FORGE_PREFILL_LOOKAHEAD" type="checkbox"> P128 lookahead</label>
+    <label><input data-flag="FORGE_RING_LOOKUP_TAIL" type="checkbox"> Lookup tail</label>
+    <label>Turns to prepare for eviction<input id="evict" type="number" min="1" value="1"></label>
+    <button id="prepare" type="button" disabled>Prepare eviction</button>
+  </details>
+  <div class="files"><button id="export" type="button">Export JSON</button><button id="import" type="button">Import JSON</button></div>
+  <input id="file" type="file" accept=".json,application/json" hidden>
+</aside>
+<section aria-label="Conversation">
+  <div id="messages" role="log" aria-live="off"></div>
+  <div id="status" role="status">Send a message to start the device session.</div>
+  <form id="compose">
+    <textarea id="prompt" aria-label="Message" rows="2" placeholder="Write a message" required></textarea>
+    <button type="submit">Send</button>
+  </form>
+</section>
+</main>
+</body>
+</html>

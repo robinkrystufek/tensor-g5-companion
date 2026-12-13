@@ -1,0 +1,29 @@
+:root { color-scheme: dark; font: 16px/1.5 "Segoe UI", system-ui, sans-serif; background: #141719; color: #e9eeed; }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 1120px; padding: 0 24px; }
+header { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #394441; padding: 16px 0; }
+h1 { font-size: 1.4rem; margin: 0; }
+main { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 24px; padding: 24px 0; }
+aside { background: #1d2524; border: 1px solid #394441; border-radius: 16px; padding: 16px; align-self: start; }
+summary { cursor: pointer; font-weight: 650; }
+label { display: block; margin: 12px 0; }
+aside p, #status, small { color: #b5c4bf; font-size: .875rem; }
+textarea, select, input[type=number], button { font: inherit; color: inherit; border: 1px solid #526460; border-radius: 9px; background: #141b1a; padding: 8px 10px; }
+aside textarea, select, input[type=number] { display: block; width: 100%; }
+textarea { resize: vertical; }
+button { cursor: pointer; }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 2px solid #a5e5ce; outline-offset: 2px; }
+.files { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+section { display: flex; flex-direction: column; height: calc(100dvh - 120px); min-height: 350px; }
+#messages { flex: 1; overflow: auto; padding: 0 6px; }
+article { background: #222b29; margin: 0 12% 12px 0; padding: 12px 16px; border-radius: 14px; overflow-wrap: anywhere; }
+article.user { background: #28443b; margin: 0 0 12px 12%; }
+article.inactive { border: 1px dashed #64736d; }
+article p { margin: 4px 0; white-space: pre-wrap; }
+article pre { white-space: pre-wrap; max-height: 160px; overflow: auto; }
+#status { min-height: 1.5em; margin: 8px 0; }
+form { display: flex; gap: 8px; align-items: stretch; }
+form textarea { flex: 1; min-width: 0; }
+form button { background: #a5e5ce; color: #142620; font-weight: 650; }
+@media (max-width: 700px) { body { padding: 0 12px; } main { grid-template-columns: 1fr; gap: 12px; } section { height: 70dvh; } }
