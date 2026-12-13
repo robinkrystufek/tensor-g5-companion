@@ -48,11 +48,11 @@ python3 examples/prefix_smoke.py "$device_dir" --serial "$serial"
 
 ## Continuous conversations on Tensor G5
 
-The ordered-ring variant combines a chronological 576-slot local cache, the dense assistant and the absolute P128 prefill anchor. The companion detects the graph in the single-file model. [Package identity and source extents](https://github.com/robinkrystufek/Forge-GM-lab/blob/experiment/e4b-g5-compilation-pipeline/docs/research/pr110-envelope/RING-COMPANION.md)
+The ordered-ring variant uses a chronological 576-slot local cache for decoding with the dense assistant. The four-cut compact package uses a resident 640-slot local prefill cache and 4,096-slot global history. The executor detects either prefill layout from the supplied package. [Package and qualification](https://github.com/robinkrystufek/Forge-GM-lab/blob/experiment/e4b-g5-compilation-pipeline/docs/research/pr110-envelope/P128-COMPACT-CHAT.md)
 
 ```sh
-model=/path/to/gemma-e4b-ring-dense.litertlm
-python3 prepare_bundle.py out "$model" --model-sha256 2a47ac0edba77d185fd6338b61acbc035dc96e7202983ab5f8e99ed59950b647
+model=/path/to/gemma-e4b-p640-ring-dense.litertlm
+python3 prepare_bundle.py out "$model" --model-sha256 12fd85b14577fd3648ce2a2ee93c5d62acb44dc90b9584b028ab993970625efb
 device_dir=$(python3 install_android.py "$model" --bundle out --serial "$serial")
 adb -s "$serial" shell -T "cd '$device_dir' && LD_LIBRARY_PATH=. FORGE_CHAT_ROLLING=1 FORGE_CHAT_PREFIX_REUSE=1 ./gemma-g5 model.litertlm --chat"
 ```

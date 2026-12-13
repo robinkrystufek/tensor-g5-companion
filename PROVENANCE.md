@@ -8,3 +8,5 @@ The continuous-chat executor corresponds to [Forge-GM-lab 093aa0e8](https://gith
 - The locally provisioned compact Tensor G5 model derives from Google's Gemma 4 E4B IT weights, tokenizer and assistant. Model use and redistribution are subject to the applicable model licenses and Tensor SDK terms.
 
 The signed suffix-only route migration comes from [cfa20770](https://github.com/robinkrystufek/Forge-GM-lab/commit/cfa207703f233d1389029a1c316a915f97c0fa7e). The optional persistent prefix comes from [8f340eb8](https://github.com/robinkrystufek/Forge-GM-lab/commit/8f340eb8c26a61b0d2e5f68b939c340c244e1bcb). The public-input smoke fixture is adapted from that PR's [exact parity panel](https://github.com/robinkrystufek/Forge-GM-lab/blob/5df143056be387f41b9254899c3fd95e1e6eae6b/docs/research/pr110-envelope/PERSISTENT-PREFIX.md).
+
+The four-cut compact prefill executor is exported from [Forge-GM-lab 4cda7d13](https://github.com/robinkrystufek/Forge-GM-lab/commit/4cda7d13). Local prefill rows use signed 640-slot views. The 4,096-slot absolute anchor retains the committed history for decode, prefix reuse and eviction replay.
