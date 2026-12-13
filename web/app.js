@@ -190,6 +190,10 @@ byId('file').addEventListener('change', event => {
   run(async () => {
     const data = JSON.parse(await file.text());
     const config = data.settings;
+    // Older version 1 exports inherit the default for incremental masks.
+    if (config?.flags && typeof config.flags === 'object' && !('FORGE_PREFILL_DELTA_MASK' in config.flags)) {
+      config.flags.FORGE_PREFILL_DELTA_MASK = 1;
+    }
     if (data.version !== 1 || !Array.isArray(data.turns) || !Number.isInteger(data.active) ||
         data.active < 0 || data.active > data.turns.length ||
         !data.turns.every(turn => typeof turn?.user === 'string' && typeof turn.assistant === 'string') ||

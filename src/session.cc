@@ -183,7 +183,7 @@ struct Features {
         lookup.fill(ids,reinterpret_cast<float*>(dest.data));
     }
     void target(Graph& graph,int pos,const Ids& ids,int valid,int capacity=kCapacity,
-                const PreparedTables* staged=nullptr) {
+                const PreparedTables* staged=nullptr, int previous_mask_pos=-1) {
         const int width=static_cast<int>(ids.size());
         if ((width!=8 && width!=128) || pos<0 || valid<=0 || valid>width || pos>capacity-valid)
             throw std::runtime_error("invalid target request");
@@ -226,6 +226,15 @@ struct Features {
                 const int absolute_last=pos+std::min(i,valid-1);
                 const int last=absolute_last-base;
                 const int first=local?std::max(0,absolute_last-511)-base:0;
+                // Consecutive absolute P128 blocks move both visible endpoints
+                // forward. Each row retains its old values outside the two deltas.
+                if (previous_mask_pos >= 0 && !ring && width == 128) {
+                    const int old_last = previous_mask_pos + std::min(i, pos - previous_mask_pos - 1);
+                    const int old_first = local ? std::max(0, old_last - 511) : 0;
+                    std::fill(mask + old_first, mask + std::min(first, old_last + 1), kMasked);
+                    std::fill(mask + std::max(first, old_last + 1), mask + last + 1, 0.f);
+                    continue;
+                }
                 std::fill(mask,mask+first,kMasked);
                 std::fill(mask+first,mask+last+1,0.f);
                 std::fill(mask+last+1,mask+extent,kMasked);
@@ -339,6 +348,9 @@ int64_t prefill_prompt(Api& api, Graph& pre, Graph& decode, Features& features,
     Graph& prefill = width == 8 ? decode : pre;
     const char* ahead = std::getenv("FORGE_PREFILL_LOOKAHEAD");
     const bool lookahead = width == 128 && ahead && std::strcmp(ahead, "1") == 0;
+    const char* delta_env = std::getenv("FORGE_PREFILL_DELTA_MASK");
+    const bool delta_mask = width == 128 && (!delta_env || std::strcmp(delta_env, "0") != 0);
+    int previous_mask_pos = -1;
     Features::PreparedTables staged;
     int staged_at = -1, staged_blocks = 0;
     int64_t overlap_us = 0;
@@ -352,7 +364,7 @@ int64_t prefill_prompt(Api& api, Graph& pre, Graph& decode, Features& features,
         int valid=std::min(width-pos%width,end-pos);
         auto ids=block_ids(pos,valid);
         auto a=Clock::now();
-        features.target(prefill,pos,ids,valid,kCapacity,staged_at == pos ? &staged : nullptr);
+        features.target(prefill,pos,ids,valid,kCapacity,staged_at == pos ? &staged : nullptr, previous_mask_pos);
         aux+=micros(a);
         const int next = pos+valid;
         if (lookahead && next < end) {
@@ -380,6 +392,7 @@ int64_t prefill_prompt(Api& api, Graph& pre, Graph& decode, Features& features,
         auto b=Clock::now();
         prefill.commit(pos,valid,kCapacity,width);
         commit+=micros(b);
+        if (delta_mask) previous_mask_pos = pos;
         pos+=valid;
     }
     auto prepared=micros(start);
