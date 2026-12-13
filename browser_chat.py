@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Loopback HTTP adapter for the Android companion's resident JSONL session."""
 import argparse
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -48,7 +49,9 @@ class Companion:
             process.kill()
             process.wait()
         finally:
-            process.stdin.close()
+            # ADB may have exited before the final buffered flush.
+            with suppress(OSError):
+                process.stdin.close()
 
     def read(self):
         try:
