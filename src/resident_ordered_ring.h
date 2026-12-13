@@ -61,13 +61,16 @@ struct OrderedRing {
             !graph.alias.count(graph.ports.at("kv_cache_k_23")) ||
             !graph.alias.count(graph.ports.at("kv_cache_v_23")))
             throw std::runtime_error("incomplete ordered ring signed ports");
+        const char* local_access = std::getenv("FORGE_RING_RARE_LOCAL");
+        const bool rare_local = local_access ? std::strcmp(local_access, "1") == 0 : cache_mode == "rare";
         for (const auto& owner : locals) {
             auto& edge = graph.plan.edges.at(owner.id);
             AHardwareBuffer_Desc desc{};
             desc.width = edge.size + origin_at(capacity - 1) * owner.stripe;
             desc.height = desc.layers = 1;
             desc.format = AHARDWAREBUFFER_FORMAT_BLOB;
-            desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+            edge.rare_cpu_access = rare_local;
+            desc.usage = edge.cpu_usage(false) | edge.cpu_usage(true) |
                          AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
             step = "allocate ordered local edge " + std::to_string(owner.id);
             CALL(AHardwareBuffer_allocate(&desc, &edge.buffer));

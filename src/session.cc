@@ -168,18 +168,36 @@ struct Features {
         :embed(pkg.get("embedder"),1,kHidden),ple(pkg.get("per_layer_embedder"),42,256),
          aux("aux",pkg.get("aux").bytes,pkg.get("aux").size),
          mtp("mtp_aux",pkg.get("mtp_aux").bytes,pkg.get("mtp_aux").size) {}
+    // One unpublished host block, populated while the previous P128 call is in flight.
+    struct PreparedTables { std::vector<float> embeddings, per_layer; };
+    void prepare_tables(const Ids& ids, PreparedTables& staged) {
+        staged.embeddings.resize(ids.size()*embed.width*embed.slabs.size());
+        staged.per_layer.resize(ids.size()*ple.width*ple.slabs.size());
+        embed.fill(ids, staged.embeddings.data());
+        ple.fill(ids, staged.per_layer.data());
+    }
     void tables(Graph& graph,const char* port,const Lookup& lookup,const Ids& ids) {
         auto& edge=graph.get(port);
         if (edge.size!=ids.size()*lookup.width*lookup.slabs.size()*sizeof(float)) throw std::runtime_error("feature shape");
         Mapping dest(edge,true);
         lookup.fill(ids,reinterpret_cast<float*>(dest.data));
     }
-    void target(Graph& graph,int pos,const Ids& ids,int valid,int capacity=kCapacity) {
+    void target(Graph& graph,int pos,const Ids& ids,int valid,int capacity=kCapacity,
+                const PreparedTables* staged=nullptr) {
         const int width=static_cast<int>(ids.size());
         if ((width!=8 && width!=128) || pos<0 || valid<=0 || valid>width || pos>capacity-valid)
             throw std::runtime_error("invalid target request");
-        tables(graph,"embeddings",embed,ids);
-        tables(graph,"per_layer_embeddings",ple,ids);
+        if (staged) {
+            for (const auto& [port, values] : {std::pair{"embeddings", &staged->embeddings},
+                                               std::pair{"per_layer_embeddings", &staged->per_layer}}) {
+                const size_t bytes = values->size()*sizeof(float);
+                if (bytes != graph.get(port).size) throw std::runtime_error("wrong staged table size");
+                graph.write(port, values->data(), bytes);
+            }
+        } else {
+            tables(graph,"embeddings",embed,ids);
+            tables(graph,"per_layer_embeddings",ple,ids);
+        }
         const int group=width==128 ? 128:4;
         std::vector<int> positions(group);
         for (int i=0;i<width;i+=group) {
@@ -285,6 +303,7 @@ size_t hardware_buffer_bytes(const std::vector<Graph*>& graphs) {
 struct Request : RequestOptions {
     Ids ids;
     int previous_committed = 0;
+    bool prepared_prefix = false;
 };
 
 // Keep the leading causal prefix in the absolute prefill anchor. Discarded
@@ -308,29 +327,56 @@ void clear_discarded_rows(Graph& graph, int keep, int old_end) {
 
 #include "global_cache_probe.inc"
 
-GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Features& features,const Request& req,
-                      Graph* short_graph, GenerationObserver* observer = nullptr, Graph* mid_graph = nullptr,
-                      int prefilled = 0, bool retain_history = false, OrderedRing* ring = nullptr) {
+int64_t prefill_prompt(Api& api, Graph& pre, Graph& decode, Features& features,
+                       const Request& req, int prefilled, int end, GenerationObserver* observer) {
     const auto start=Clock::now();
-    int end=static_cast<int>(req.ids.size())-1;
-    if (prefilled < 0 || prefilled > end) throw std::runtime_error("invalid prefilled prompt length");
-    if (req.use_ring && !ring) throw std::invalid_argument("ordered ring sidecar is unavailable");
-    if (!decode.invocation && (!req.use_ring || req.prefill_width != 128))
-        throw std::invalid_argument("ring-only resident requires the ring route with P128 prefill");
+    if (prefilled < 0 || prefilled > end || end > static_cast<int>(req.ids.size()) || end > kCapacity)
+        throw std::runtime_error("invalid prefilled prompt length");
     if (prefilled == 0) decode.clear_history();
     else if (req.previous_committed > prefilled) clear_discarded_rows(decode, prefilled, req.previous_committed);
     int64_t aux=0,native_wait=0,commit=0;
     const int width = req.prefill_width;
     Graph& prefill = width == 8 ? decode : pre;
+    const char* ahead = std::getenv("FORGE_PREFILL_LOOKAHEAD");
+    const bool lookahead = width == 128 && ahead && std::strcmp(ahead, "1") == 0;
+    Features::PreparedTables staged;
+    int staged_at = -1, staged_blocks = 0;
+    int64_t overlap_us = 0;
+    auto block_ids = [&](int pos, int valid) {
+        Ids ids(req.ids.begin()+pos,req.ids.begin()+pos+valid);
+        ids.resize(width,ids.back());
+        return ids;
+    };
     for (int pos = prefilled; pos < end;) {
         if (observer) observer->checkpoint();
         int valid=std::min(width-pos%width,end-pos);
-        Ids ids(req.ids.begin()+pos,req.ids.begin()+pos+valid);
-        ids.resize(width,ids.back());
+        auto ids=block_ids(pos,valid);
         auto a=Clock::now();
-        features.target(prefill,pos,ids,valid,kCapacity);
+        features.target(prefill,pos,ids,valid,kCapacity,staged_at == pos ? &staged : nullptr);
         aux+=micros(a);
-        native_wait+=prefill.run(api);
+        const int next = pos+valid;
+        if (lookahead && next < end) {
+            // Every non-final chunk ends on an original P128 boundary. Neither
+            // these host vectors nor the read-only model tables are graph edges.
+            const auto next_ids=block_ids(next,std::min(width,end-next));
+            const auto invoke=Clock::now();
+            CALL(api.thrInvocationContextPrepareForInvoke(prefill.invocation,false));
+            CALL(api.thrInvocationContextInvokeOnce(prefill.invocation));
+            const auto staging=Clock::now();
+            try {
+                features.prepare_tables(next_ids, staged);
+            } catch (...) {
+                CALL(api.thrInvocationContextWait(prefill.invocation));
+                throw;
+            }
+            overlap_us+=micros(staging);
+            CALL(api.thrInvocationContextWait(prefill.invocation));
+            native_wait+=micros(invoke);
+            staged_at=next;
+            ++staged_blocks;
+        } else {
+            native_wait+=prefill.run(api);
+        }
         auto b=Clock::now();
         prefill.commit(pos,valid,kCapacity,width);
         commit+=micros(b);
@@ -339,7 +385,19 @@ GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Feature
     auto prepared=micros(start);
     std::cout<<"PREFILL label="<<req.label<<" rows="<<end<<" width="<<width<<" reused_rows="<<prefilled
              <<" native_us="<<native_wait
+             <<" staged_blocks="<<staged_blocks<<" staged_us="<<overlap_us
              <<" aux_us="<<aux<<" commit_us="<<commit<<" total_us="<<prepared<<'\n';
+    return prepared;
+}
+
+GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Features& features,const Request& req,
+                      Graph* short_graph, GenerationObserver* observer = nullptr, Graph* mid_graph = nullptr,
+                      int prefilled = 0, bool retain_history = false, OrderedRing* ring = nullptr) {
+    if (req.use_ring && !ring) throw std::invalid_argument("ordered ring sidecar is unavailable");
+    if (!decode.invocation && (!req.use_ring || req.prefill_width != 128))
+        throw std::invalid_argument("ring-only resident requires the ring route with P128 prefill");
+    int end=static_cast<int>(req.ids.size())-1;
+    const auto prepared = prefill_prompt(api, pre, decode, features, req, prefilled, end, observer);
     if (!observer && !req.use_ring && std::getenv("FORGE_PROBE_GLOBAL_UINT4")) {
         global_probe(api, decode, features, end, req.ids.back());
         return {end, req.ids.back()};
@@ -355,7 +413,8 @@ GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Feature
     const int compact_capacity = use_short ? ShortBucket::short_capacity : ShortBucket::mid_capacity;
     OrderedRing* active_ring = req.use_ring ? ring : nullptr;
     if (active_ring) {
-        const int reusable = retain_history && req.previous_committed == 0 ? prefilled : 0;
+        const int reusable = retain_history && !req.prepared_prefix && req.previous_committed == 0
+            ? prefilled : 0;
         active_ring->start(end, req.depth > 0, reusable);
         std::cout << "ROUTE label=" << req.label << " route=ring capacity=" << kCapacity
                   << " local_slots=" << OrderedRing::slots << " origin=" << active_ring->origin
@@ -369,7 +428,7 @@ GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Feature
     }
     const auto generated = generate(api,decode,assistant,features,"",end,req.ids.back(),req.depth,req.limit,
                                     {1,50,106},nullptr,kCapacity,true,bucket ? &*bucket : nullptr,
-                                    observer,retain_history,active_ring);
+                                    observer,retain_history,active_ring,&req.ids);
     auto decoded=micros(decode_begin);
     struct rusage usage{};
     getrusage(RUSAGE_SELF,&usage);
@@ -515,6 +574,9 @@ int main(int argc,char** argv) {
                             r.use_ring = ring.has_value();
                             return request(api,pre,target,assistant,features,r,compact,&observer,mid_graph.get(),
                                            prefilled,retain_history,ring ? &*ring : nullptr);
+                        }, [&](const Request& r, GenerationObserver& observer, int prefilled) {
+                            prefill_prompt(api, pre, target, features, r, prefilled,
+                                           static_cast<int>(r.ids.size()), &observer);
                         });
                         else for (const auto& r : requests) {
                             GenerationObserver* observer = nullptr;

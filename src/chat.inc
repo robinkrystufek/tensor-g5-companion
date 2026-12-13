@@ -66,7 +66,8 @@ void validate_messages(const Json& messages) {
     if (expect_user) throw std::invalid_argument("the last message must be from the user");
 }
 
-template<class Run> void chat_loop(const Package& package, std::ostream& replies, bool interactive, Run run) {
+template<class Run, class Prepare> void chat_loop(
+    const Package& package, std::ostream& replies, bool interactive, Run run, Prepare prepare) {
     const auto& meta = package.parts.at("metadata");
     litert::lm::proto::LlmMetadata metadata;
     if (!metadata.ParseFromArray(meta.bytes, meta.size) || metadata.jinja_prompt_template().empty() ||
@@ -81,6 +82,8 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
     std::vector<uint64_t> active_turn_ids;
     uint64_t next_turn_id = 1, accepted_turns = 0, evicted_turns_total = 0;
     PromptPrefix prefix;
+    Ids prepared_ids;
+    size_t prepared_evictions = 0;
     const char* reuse_option = std::getenv("FORGE_CHAT_PREFIX_REUSE");
     const bool reuse_prefix = reuse_option && std::string(reuse_option) == "1";
     const char* rolling_option = std::getenv("FORGE_CHAT_ROLLING");
@@ -148,7 +151,7 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
         Json messages;
         std::vector<uint64_t> turn_ids, evicted_turn_ids;
         uint64_t staged_next_turn_id = next_turn_id;
-        bool continuation = false, return_ids = false;
+        bool continuation = false, return_ids = false, text_followup = false;
         try {
             Json q;
             if (!interactive) q = Json::parse(line);
@@ -157,8 +160,9 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
             else q = {{"text",line}};
             if (!q.is_object()) throw std::invalid_argument("expected a JSON object");
             const int modes = q.contains("text") + q.contains("messages") + q.contains("continue") +
-                              q.contains("reset") + q.contains("close");
-            if (modes != 1) throw std::invalid_argument("choose one of text, messages, continue, reset or close");
+                              q.contains("prepare") + q.contains("reset") + q.contains("close");
+            if (modes != 1)
+                throw std::invalid_argument("choose one of text, messages, continue, prepare, reset or close");
             if (q.contains("close")) { emit({{"event","closed"}}); break; }
             if (q.contains("reset")) {
                 history = Json::array();
@@ -166,7 +170,52 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
                 next_turn_id = 1;
                 accepted_turns = evicted_turns_total = 0;
                 prefix.clear();
+                prepared_ids.clear();
                 emit({{"event","reset"}});
+                continue;
+            }
+            if (q.contains("prepare")) {
+                if (!rolling || !reuse_prefix)
+                    throw std::invalid_argument("prepare requires rolling chat and prefix reuse");
+                const auto& count = q.at("prepare").at("evict_turns");
+                if (!count.is_number_integer() || count < 1 || count > active_turn_ids.size())
+                    throw std::invalid_argument("prepare evict_turns must count existing complete turns");
+                const size_t evictions = count.get<size_t>();
+                if (!prepared_ids.empty() && prepared_evictions == evictions) {
+                    emit({{"event","prepared"},{"cached_prompt_tokens",prepared_ids.size()},{"prefill_us",0}});
+                    continue;
+                }
+                Json retained = history;
+                const size_t first = retained.front().at("role") == "system" ? 1 : 0;
+                auto oldest = retained.begin() + first;
+                retained.erase(oldest, oldest + 2 * evictions);
+                // Two different user messages avoid baking the template's generation suffix
+                // into the prepared prefix. The real token IDs still have to match at use.
+                retained.push_back({{"role","user"},{"content","a"}});
+                render(retained, req.ids);
+                retained.back()["content"] = "Z";
+                Ids alternate;
+                render(retained, alternate);
+                const size_t shared = std::mismatch(req.ids.begin(), req.ids.end(),
+                                                    alternate.begin(), alternate.end()).first - req.ids.begin();
+                // End on a P128 boundary so the real request uses the same prefill tiles.
+                const size_t usable = std::min(shared, size_t{kCapacity - 1});
+                req.ids.resize(usable / req.prefill_width * req.prefill_width);
+                if (req.ids.empty()) {
+                    emit({{"event","prepared"},{"cached_prompt_tokens",0},{"prefill_us",0}});
+                    continue;
+                }
+                const int reused = prefix.reuse_after_eviction(req.ids);
+                req.previous_committed = prefix.committed_rows();
+                prefix.clear();
+                prepared_ids.clear();
+                req.label = "prepare";
+                const auto start = Clock::now();
+                prepare(req, out, reused);
+                out.checkpoint();
+                prepared_ids = std::move(req.ids);
+                prepared_evictions = evictions;
+                emit({{"event","prepared"},{"cached_prompt_tokens",prepared_ids.size()},{"prefill_us",micros(start)}});
                 continue;
             }
             req.depth = q.value("depth",3);
@@ -186,10 +235,11 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
             if ((req.depth != 0 && req.depth != 3) || req.limit <= 0 || req.limit > kCapacity)
                 throw std::invalid_argument("depth must be 0 or 3 and max_tokens must be between 1 and 4096");
             continuation = q.contains("continue");
+            text_followup = q.contains("text");
             if (continuation) encode(q.at("continue").get<std::string>(), req.ids);
             else {
                 messages = q.contains("messages") ? q.at("messages") : history;
-                if (q.contains("text")) messages.push_back({{"role","user"},{"content",q.at("text")}});
+                if (text_followup) messages.push_back({{"role","user"},{"content",q.at("text")}});
                 validate_messages(messages);
                 render(messages, req.ids);
                 if (rolling) {
@@ -216,7 +266,11 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
                 throw std::invalid_argument("prompt must contain between 2 and 4096 tokens including BOS");
         } catch (const std::exception& e) {
             prefix.clear();
+            prepared_ids.clear();
             emit({{"event","error"},{"message",e.what()}});
+            continue;
+        } catch (const ChatCancelled&) {
+            emit({{"event","cancelled"}});
             continue;
         }
         int reused = prefix.reusable(req.ids);
@@ -224,9 +278,16 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
             reused = prefix.reuse_after_eviction(req.ids);
             req.previous_committed = prefix.committed_rows();
         }
+        if (text_followup && !prepared_ids.empty() && prepared_evictions == evicted_turn_ids.size() &&
+            prepared_ids.size() < req.ids.size() &&
+            std::equal(prepared_ids.begin(), prepared_ids.end(), req.ids.begin())) {
+            reused = static_cast<int>(prepared_ids.size());
+            req.prepared_prefix = true;
+        }
         // Any hardware mutation can leave a partial turn if cancelled. Publish
         // the new prefix only after the request and text decoding succeed.
         prefix.clear();
+        prepared_ids.clear();
 #ifdef FORGE_G5_SCORE_WITNESS
         if (witness_root) {
             out.witness_dir = std::string(witness_root) + "/" + std::to_string(witness_index++);
@@ -267,6 +328,7 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
         Json result = {{"event","response"},{"text",text},{"prompt_tokens",req.ids.size()},
                        {"output_tokens",visible.size()},{"stop",stopped ? "eos" : capacity ? "context" : "limit"},
                        {"ttft_us",out.first_us},{"total_us",micros(out.start)},{"cached_prompt_tokens",reused}};
+        if (req.prepared_prefix) result["prepared_prompt_tokens"] = reused;
         if (rolling && !continuation)
             result["window"] = {{"accepted_turns",accepted_turns},{"active_turn_ids",active_turn_ids},
                                 {"evicted_turn_ids",evicted_turn_ids},{"evicted_turns_total",evicted_turns_total},

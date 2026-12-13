@@ -583,6 +583,30 @@ struct GenerationObserver {
 };
 #include "resident_draft_depth.h"
 
+// Extend three dense guesses using only tokens already present in this request.
+int append_lookup_tail(Ids& block, const Ids& history, int room) {
+    if (room <= 0 || block.size() != 4 || history.empty() || history.back() != block[0]) return 0;
+    const int end = static_cast<int>(history.size());
+    const int limit = std::min(16, end+3);
+    int best = 3, source = -1;
+    for (int after = end-room; after >= 4; --after) {
+        int length = 0;
+        while (length < std::min(limit, after)) {
+            const int id = length < 3 ? block[3-length] : history[end+2-length];
+            if (history[after-1-length] != id) break;
+            ++length;
+        }
+        if (length > best) {
+            best = length;
+            source = after;
+            if (best == limit) break;
+        }
+    }
+    if (source < 0) return 0;
+    block.insert(block.end(), history.begin()+source, history.begin()+source+room);
+    return room;
+}
+
 struct GenerationEnd {
     int committed;
     int pending;
@@ -593,7 +617,7 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
               int position, int token, int depth, int limit, const Set& stop,
               const ClusterHead* cluster = nullptr, int capacity = kContext, bool history_ready = false,
               ShortBucket* bucket = nullptr, GenerationObserver* observer = nullptr,
-              bool retain_history = false, OrderedRing* ring = nullptr) {
+              bool retain_history = false, OrderedRing* ring = nullptr, const Ids* prompt = nullptr) {
     if (position < 1 || position >= capacity || token < 0 || token >= kVocab)
         throw std::runtime_error("invalid last prompt token");
     const bool full_output_budget = capacity != kContext || limit == capacity - position - 1;
@@ -644,6 +668,13 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
               << " round_us=" << micros(cold) << '\n';
     if (cache_trace) log_cache_phases(cold_commit, cold_invoke, position - 1, activation);
     const bool adaptive = depth == kAdaptiveDraftDepth;
+    const char* lookup = std::getenv("FORGE_RING_LOOKUP_TAIL");
+    const bool extend_dense = ring && prompt && depth == 3 && lookup && std::strcmp(lookup, "1") == 0;
+    Ids history;
+    if (extend_dense) {
+        history = *prompt;
+        history.push_back(token);
+    }
     AdaptiveDraftDepth policy;
     while (!stop.count(token) && position < capacity && emitted < limit) {
         if (observer) observer->checkpoint();
@@ -692,6 +723,11 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
                     assistant.read("projected_activations", projected.data(), kHidden * sizeof(float));
             }
         }
+        const int dense_width = valid;
+        if (extend_dense && valid == 4) {
+            const int room = std::min(OrderedRing::available(position), allowance) - valid;
+            valid += append_lookup_tail(proposals, history, room);
+        }
         const auto draft = valid > 1 ? micros(draft_begin) : 0;
         const auto aux_begin = Clock::now();
         proposals.resize(kWidth, token);
@@ -737,6 +773,7 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
                   << " commit_us=" << commit << " round_us=" << all << " emitted=";
         const char* separator = "";
         for (int id : output) { std::cout << separator << id; separator = ","; }
+        if (extend_dense) std::cout << " lookup_rows=" << valid-dense_width;
         if (std::getenv("FORGE_DRAFT_TRACE")) {
             std::cout << " proposals=";
             for (int i = 0; i < valid; ++i) std::cout << (i ? "," : "") << proposals[i];
@@ -747,6 +784,7 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
             target.log_proposal_scores(position, proposals, valid, accepted, output.back());
         position += retained;
         emitted += output.size();
+        if (extend_dense) history.insert(history.end(), output.begin(), output.end());
         token = output.back();
         if (observer) observer->generated(output);
     }
