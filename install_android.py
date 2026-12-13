@@ -6,13 +6,19 @@ from pathlib import Path
 import subprocess
 import uuid
 
+GOOGLE_MODEL = "937332532c1c3ee95ba78e99fd2fc9b81c682dcc89b44d6dc38680fbfb2e6dc1"
+ORDERED_KV = {
+    "ring.tsv": "9059c990e008b0d7ab5b0293c5fb03195c6ae19e89b9a9c58126d6fc79ff5d23",
+    "ring.ports": "998b0c494b2af58dca9ca3c30b094756ba0a612a0520c9c8261d23c04a4612bf",
+    "ring.bin": "17c96801dab25e34d60d0d75b32be67f87ad5db2ddaab1fb57e42f30ed7be7ae",
+}
 
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f,"sha256").hexdigest()
 
 
-def install(model, bundle, adb, serial):
+def install(model, bundle, adb, serial, ordered_kv=None):
     def device(*args):
         return subprocess.run([adb,"-s",serial,*args],capture_output=True,text=True,check=True).stdout.strip()
 
@@ -23,6 +29,12 @@ def install(model, bundle, adb, serial):
     identity = manifest["files"]
     if set(files) != set(identity):
         raise ValueError("Unexpected runtime file list")
+    if ordered_kv is not None:
+        if identity["model.litertlm"]["sha256"] != GOOGLE_MODEL:
+            raise ValueError("Ordered KV requires the Google INT8 PLE Tensor G5 model")
+        for name, expected in ORDERED_KV.items():
+            files[name] = ordered_kv/name
+            identity[name] = {"bytes": files[name].stat().st_size, "sha256": expected}
     for name,path in files.items():
         if path.stat().st_size != identity[name]["bytes"] or digest(path) != identity[name]["sha256"]:
             raise ValueError(f"Local file does not match release manifest: {name}")
@@ -55,5 +67,6 @@ if __name__ == "__main__":
     parser.add_argument("--bundle",type=Path,default=Path(__file__).resolve().parent)
     parser.add_argument("--adb",default="adb")
     parser.add_argument("--serial",required=True)
+    parser.add_argument("--ordered-kv", type=Path, help="directory with the matching ring.bin, ring.ports and ring.tsv")
     args = parser.parse_args()
-    print(install(args.model,args.bundle,args.adb,args.serial))
+    print(install(args.model,args.bundle,args.adb,args.serial,args.ordered_kv))

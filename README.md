@@ -45,3 +45,25 @@ The two-turn smoke test enables reuse, checks that the first turn is cold, and r
 ```sh
 python3 examples/prefix_smoke.py "$device_dir" --serial "$serial"
 ```
+
+## Continuous conversations on Tensor G5
+
+The ordered-ring variant combines a chronological 576-slot local cache, the dense assistant and the absolute P128 prefill anchor. The companion detects the graph in the single-file model. [Package identity and source extents](https://github.com/robinkrystufek/Forge-GM-lab/blob/experiment/e4b-g5-compilation-pipeline/docs/research/pr110-envelope/RING-COMPANION.md)
+
+```sh
+model=/path/to/gemma-e4b-ring-dense.litertlm
+python3 prepare_bundle.py out "$model" --model-sha256 2a47ac0edba77d185fd6338b61acbc035dc96e7202983ab5f8e99ed59950b647
+device_dir=$(python3 install_android.py "$model" --bundle out --serial "$serial")
+adb -s "$serial" shell -T "cd '$device_dir' && LD_LIBRARY_PATH=. FORGE_CHAT_ROLLING=1 FORGE_CHAT_PREFIX_REUSE=1 ./gemma-g5 model.litertlm --chat"
+```
+
+Wait for `ready`, send one JSON object per line, and wait for `response` before each follow-up. Send the system message once.
+
+```jsonl
+{"messages":[{"role":"system","content":"Keep a field notebook. Use metric units."},{"role":"user","content":"We measured 14 mm of rain overnight. Start today's entry."}],"max_tokens":96}
+{"text":"Add a 7 mm observation from this afternoon and give today's total.","max_tokens":96}
+```
+
+The process can continue across repeated 4,096-token rollovers. Each request reserves `max_tokens` for its response, keeps the initial system message and the latest user input, and drops the oldest complete user/assistant pairs until the rendered prompt fits. `window.active_turn_ids` and `window.evicted_turn_ids` report which turns remain. An oversized system-plus-user pair returns an error. Changed causal histories are prefilled at their new positions. `cached_prompt_tokens` counts the matching rows retained from the preceding request. The working attention span is 4,096 tokens. See the [protocol and controls](https://github.com/robinkrystufek/Forge-GM-lab/blob/experiment/e4b-g5-compilation-pipeline/docs/research/pr110-envelope/ROLLING-CHAT.md).
+
+For the separate sidecar layout, prepare the original Google model bundle with the SHA-256 given above. Pass `--ordered-kv /path/to/sidecar` to `install_android.py`. It verifies all three caller-supplied files. Add `FORGE_RING_W8_GRAPH=./ring FORGE_RING_W8_ONLY=1` to the phone command for that layout.

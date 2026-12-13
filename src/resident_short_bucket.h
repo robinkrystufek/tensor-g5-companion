@@ -4,7 +4,7 @@ enum class CacheOwners { all, assistant, target_only };
 
 // K and V retain their signed representation but use different position axes.
 inline size_t copy_bucket_rows(Graph& source, int source_capacity, Graph& dest, int dest_capacity,
-                               int first, int count, CacheOwners owners) {
+                               int first, int count, CacheOwners owners, bool clear_suffix = false) {
     if (first < 0 || count < 0 || first + count > std::min(source_capacity, dest_capacity))
         throw std::runtime_error("bad signed bucket extent");
     if (!count) return 0;
@@ -26,9 +26,12 @@ inline size_t copy_bucket_rows(Graph& source, int source_capacity, Graph& dest, 
         if (src.size % (source_capacity * lanes))
             throw std::runtime_error("invalid signed owner geometry");
         const size_t row = src.size / (source_capacity * lanes);
-        for (size_t i = 0; i < lanes; ++i)
-            std::memcpy(output.data + (i * dest_capacity + first) * row,
-                        input.data + (i * source_capacity + first) * row, count * row);
+        for (size_t i = 0; i < lanes; ++i) {
+            auto* out = output.data + (i * dest_capacity + first) * row;
+            std::memcpy(out, input.data + (i * source_capacity + first) * row, count * row);
+            if (clear_suffix)
+                std::memset(out + count*row, 0, (dest_capacity-first-count)*row);
+        }
         bytes += lanes * count * row;
         ++ports;
     }
@@ -49,8 +52,10 @@ struct ShortBucket {
         : short_graph(short_graph), compact_capacity(extent), seeded(prefilled), committed(prefilled), mirror(mirror) {
         if ((extent != short_capacity && extent != mid_capacity) || prefilled < 0 || prefilled >= extent)
             throw std::runtime_error("invalid compact bucket geometry");
-        short_graph.clear_history();
-        copy_bucket_rows(full, full_capacity, short_graph, compact_capacity, 0, seeded, CacheOwners::all);
+        const char* seed_mode = std::getenv("FORGE_BUCKET_FUSED_SEED");
+        const bool fused = seeded && seed_mode && std::strcmp(seed_mode, "1") == 0;
+        if (!fused) short_graph.clear_history();
+        copy_bucket_rows(full, full_capacity, short_graph, compact_capacity, 0, seeded, CacheOwners::all, fused);
     }
     size_t finish(Graph& full) {
         if (!active) return 0;

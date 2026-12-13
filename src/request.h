@@ -9,9 +9,10 @@ struct RequestOptions {
     std::string label, prompt_file, evidence;
     int depth = 0, limit = 0, prefill_width = 128;
     bool use_short = true;
+    bool use_ring = false;
 };
 
-// Each record can end in an optional bucket name followed by an optional
+// Each record can end in an optional route name followed by an optional
 // prefill width. The five-column records used by existing fixtures stay valid.
 inline bool parse_request(const std::string& line, RequestOptions& result) {
     std::istringstream row(line);
@@ -32,8 +33,9 @@ inline bool parse_request(const std::string& line, RequestOptions& result) {
     }
     std::string option;
     if (!(row >> option)) return true;
-    if (option == "full" || option == "short") {
+    if (option == "full" || option == "short" || option == "ring") {
         result.use_short = option == "short";
+        result.use_ring = option == "ring";
         if (!(row >> option)) return true;
     }
     if (option == "8") result.prefill_width = 8;

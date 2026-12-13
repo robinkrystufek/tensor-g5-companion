@@ -193,21 +193,35 @@ struct Features {
                 graph.write(key,TfLiteTensorData(tensor),bytes,(i/group)*bytes);
             }
         }
+        const bool ring = graph.ports.count("cache_local_position_k") != 0;
+        const int origin = ring ? OrderedRing::origin_at(pos) : 0;
+        if (ring && (capacity != OrderedRing::capacity || valid > OrderedRing::available(pos)))
+            throw std::runtime_error("invalid ordered local target request");
         for (bool local:{true,false}) {
+            const int base = local ? origin : 0;
+            const int extent = local && ring ? OrderedRing::slots : capacity;
             auto& edge=graph.get(local?"mask_local":"mask_global");
-            if(edge.size!=size_t(width)*capacity*sizeof(float)) throw std::runtime_error("wrong mask shape");
+            if(edge.size!=size_t(width)*extent*sizeof(float)) throw std::runtime_error("wrong mask shape");
             Mapping dest(edge,true);
             float* mask=reinterpret_cast<float*>(dest.data);
-            for(int i=0;i<width;++i,mask+=capacity) {
-                int last=pos+std::min(i,valid-1), first=local?std::max(0,last-511):0;
+            for(int i=0;i<width;++i,mask+=extent) {
+                const int absolute_last=pos+std::min(i,valid-1);
+                const int last=absolute_last-base;
+                const int first=local?std::max(0,absolute_last-511)-base:0;
                 std::fill(mask,mask+first,kMasked);
                 std::fill(mask+first,mask+last+1,0.f);
-                std::fill(mask+last+1,mask+capacity,kMasked);
+                std::fill(mask+last+1,mask+extent,kMasked);
             }
         }
         const int key[]{0,0,pos,0}, value[]{0,0,0,pos};
         graph.write("cache_position_k",key,sizeof(key));
         graph.write("cache_position_v",value,sizeof(value));
+        if (ring) {
+            const int slot = pos - origin;
+            const int local_key[]{0,0,slot,0}, local_value[]{0,0,0,slot};
+            graph.write("cache_local_position_k",local_key,sizeof(local_key));
+            graph.write("cache_local_position_v",local_value,sizeof(local_value));
+        }
     }
     void assistant_aux(Graph& graph,int pos,int capacity) {
         for (auto signature : {std::string("rope"),"mask_cache_"+std::to_string(capacity)}) {
@@ -268,17 +282,43 @@ size_t hardware_buffer_bytes(const std::vector<Graph*>& graphs) {
     return bytes;
 }
 
-struct Request : RequestOptions { Ids ids; };
+struct Request : RequestOptions {
+    Ids ids;
+    int previous_committed = 0;
+};
+
+// Keep the leading causal prefix in the absolute prefill anchor. Discarded
+// rows must also disappear from masked slots and from endpoint witnesses.
+void clear_discarded_rows(Graph& graph, int keep, int old_end) {
+    if (keep < 0 || old_end <= keep || old_end > kCapacity)
+        throw std::runtime_error("invalid discarded KV range");
+    for (const auto& [name,id] : graph.ports) {
+        if (name.rfind("kv_cache_",0) != 0) continue;
+        auto& edge = graph.plan.edges.at(id);
+        const size_t channels = edge.size / kCapacity;
+        const size_t lanes = name[9] == 'k' ? 2 : channels;
+        if (edge.type != 9 || !lanes || !channels || channels*kCapacity != edge.size || channels%lanes)
+            throw std::runtime_error("unexpected absolute KV geometry");
+        const size_t stripe = channels / lanes;
+        Mapping map(edge,true);
+        for (size_t lane = 0; lane < lanes; ++lane)
+            std::memset(map.data+(lane*kCapacity+keep)*stripe,0,(old_end-keep)*stripe);
+    }
+}
 
 #include "global_cache_probe.inc"
 
 GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Features& features,const Request& req,
                       Graph* short_graph, GenerationObserver* observer = nullptr, Graph* mid_graph = nullptr,
-                      int prefilled = 0, bool retain_history = false) {
+                      int prefilled = 0, bool retain_history = false, OrderedRing* ring = nullptr) {
     const auto start=Clock::now();
     int end=static_cast<int>(req.ids.size())-1;
     if (prefilled < 0 || prefilled > end) throw std::runtime_error("invalid prefilled prompt length");
+    if (req.use_ring && !ring) throw std::invalid_argument("ordered ring sidecar is unavailable");
+    if (!decode.invocation && (!req.use_ring || req.prefill_width != 128))
+        throw std::invalid_argument("ring-only resident requires the ring route with P128 prefill");
     if (prefilled == 0) decode.clear_history();
+    else if (req.previous_committed > prefilled) clear_discarded_rows(decode, prefilled, req.previous_committed);
     int64_t aux=0,native_wait=0,commit=0;
     const int width = req.prefill_width;
     Graph& prefill = width == 8 ? decode : pre;
@@ -300,7 +340,7 @@ GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Feature
     std::cout<<"PREFILL label="<<req.label<<" rows="<<end<<" width="<<width<<" reused_rows="<<prefilled
              <<" native_us="<<native_wait
              <<" aux_us="<<aux<<" commit_us="<<commit<<" total_us="<<prepared<<'\n';
-    if (!observer && std::getenv("FORGE_PROBE_GLOBAL_UINT4")) {
+    if (!observer && !req.use_ring && std::getenv("FORGE_PROBE_GLOBAL_UINT4")) {
         global_probe(api, decode, features, end, req.ids.back());
         return {end, req.ids.back()};
     }
@@ -313,14 +353,23 @@ GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Feature
     const bool use_short = short_graph && end < ShortBucket::short_capacity;
     auto* compact = use_short ? short_graph : mid_graph;
     const int compact_capacity = use_short ? ShortBucket::short_capacity : ShortBucket::mid_capacity;
-    if (compact && req.use_short && end < compact_capacity) {
-        bucket.emplace(*compact, decode, end, req.depth > 0, compact_capacity);
-        std::cout << "ROUTE label=" << req.label << " capacity=" << compact_capacity
+    OrderedRing* active_ring = req.use_ring ? ring : nullptr;
+    if (active_ring) {
+        const int reusable = retain_history && req.previous_committed == 0 ? prefilled : 0;
+        active_ring->start(end, req.depth > 0, reusable);
+        std::cout << "ROUTE label=" << req.label << " route=ring capacity=" << kCapacity
+                  << " local_slots=" << OrderedRing::slots << " origin=" << active_ring->origin
                   << " setup_us=" << micros(decode_begin) << '\n';
+    } else if (compact && req.use_short && end < compact_capacity) {
+        bucket.emplace(*compact, decode, end, req.depth > 0, compact_capacity);
+        std::cout << "ROUTE label=" << req.label << " route=bucket capacity=" << compact_capacity
+                  << " setup_us=" << micros(decode_begin) << '\n';
+    } else {
+        std::cout << "ROUTE label=" << req.label << " route=full capacity=" << kCapacity << " setup_us=0\n";
     }
     const auto generated = generate(api,decode,assistant,features,"",end,req.ids.back(),req.depth,req.limit,
                                     {1,50,106},nullptr,kCapacity,true,bucket ? &*bucket : nullptr,
-                                    observer,retain_history);
+                                    observer,retain_history,active_ring);
     auto decoded=micros(decode_begin);
     struct rusage usage{};
     getrusage(RUSAGE_SELF,&usage);
@@ -393,21 +442,42 @@ int main(int argc,char** argv) {
         const auto available_before = proc_kib("/proc/meminfo", "MemAvailable:");
         Package package(argv[1]);
         Features features(package);
-        Graph target=native(package,"prefill_decode","verify_cache_4096");
+        const bool packaged_ring = package.parts.count("tf_lite_ordered_ring") != 0;
+        const char* ring_mode = std::getenv("FORGE_RING_W8_ONLY");
+        const bool ring_only = packaged_ring || (ring_mode && std::string(ring_mode) == "1");
+        Graph target=native(package,"prefill_decode",packaged_ring ? "ring_absolute_anchor_4096" : "verify_cache_4096");
         Graph pre=native(package,"prefill_decode","prefill_128_cache_4096");
         Graph assistant=native(package,"mtp_drafter","");
+        std::unique_ptr<Graph> ring_graph;
+        if (const char* sidecar = std::getenv("FORGE_RING_W8_GRAPH"); sidecar && *sidecar) {
+            if (packaged_ring) throw std::runtime_error("ordered ring package already contains the native verifier");
+            ring_graph = std::make_unique<Graph>(sidecar);
+        } else if (packaged_ring) {
+            ring_graph.reset(new Graph(native(package,"ordered_ring","verify_ring_cache_4096")));
+        }
+        if (ring_graph) {
+            const size_t assistant_histories = std::count_if(assistant.ports.begin(), assistant.ports.end(),
+                [](const auto& port) { return port.first.rfind("kv_cache_", 0) == 0; });
+            if (assistant_histories != 4 || !assistant.ports.count("logits") ||
+                !assistant.ports.count("kv_cache_k_22") || !assistant.ports.count("kv_cache_v_22") ||
+                !assistant.ports.count("kv_cache_k_23") || !assistant.ports.count("kv_cache_v_23"))
+                throw std::runtime_error("ordered ring requires the original dense assistant");
+        }
+        if (ring_only && !ring_graph) throw std::runtime_error("ring-only resident requires FORGE_RING_W8_GRAPH");
         std::unique_ptr<Graph> short_graph;
         const char* sidecar = std::getenv("FORGE_SHORT_W8_GRAPH");
         bool packaged_short = false;
         for (auto* signature : *package.get("prefill_decode").model()->signature_defs())
             if (signature->signature_key()->str() == "verify_cache_1024") packaged_short = true;
-        if ((!sidecar && packaged_short) || (sidecar && std::string(sidecar) == "package"))
-            short_graph.reset(new Graph(native(package, "prefill_decode", "verify_cache_1024")));
-        else if (sidecar && std::string(sidecar) != "off")
-            short_graph = std::make_unique<Graph>(sidecar);
         std::unique_ptr<Graph> mid_graph;
-        if (const auto* enabled = std::getenv("FORGE_W8_2048"); enabled && std::string(enabled) == "1")
-            mid_graph.reset(new Graph(native(package, "prefill_decode", "verify_cache_2048")));
+        if (!ring_only) {
+            if ((!sidecar && packaged_short) || (sidecar && std::string(sidecar) == "package"))
+                short_graph.reset(new Graph(native(package, "prefill_decode", "verify_cache_1024")));
+            else if (sidecar && std::string(sidecar) != "off")
+                short_graph = std::make_unique<Graph>(sidecar);
+            if (const auto* enabled = std::getenv("FORGE_W8_2048"); enabled && std::string(enabled) == "1")
+                mid_graph.reset(new Graph(native(package, "prefill_decode", "verify_cache_2048")));
+        }
         Api api;
         CALL(api.thrInitialize());
         auto* ctx=api.thrContextCreate();
@@ -417,13 +487,12 @@ int main(int argc,char** argv) {
         const char* override_mode = std::getenv("FORGE_CACHE_ARENAS");
         const std::string cache_mode = override_mode ? override_mode : "rare";
         if (cache_mode != "off") {
-            target.setup_cache(api, ctx, cache_mode);
+            target.setup_cache(api, ctx, cache_mode, ring_only);
             if (short_graph) short_graph->setup_cache(api, ctx, cache_mode);
             if (mid_graph) mid_graph->setup_cache(api, ctx, cache_mode);
         }
         ProgramPool pool{api,ctx};
-        run_group(api,ctx,target.plan,target.fd,0,target.plan.nodes.size(),[&](auto* target_job){
-            target.invocation=target_job;
+        auto run_with_anchor = [&] {
             pre.share(target);
             run_group(api,ctx,pre.plan,pre.fd,0,pre.plan.nodes.size(),[&](auto* pre_job){
                 pre.invocation=pre_job;
@@ -431,18 +500,21 @@ int main(int argc,char** argv) {
                 assistant.share(target);
                 run_group(api,ctx,assistant.plan,assistant.fd,0,assistant.plan.nodes.size(),[&](auto* draft_job){
                     assistant.invocation=draft_job;
+                    std::optional<OrderedRing> ring;
                     auto run_requests = [&](Graph* compact) {
                         std::cout<<"READY load_us="<<micros(start)<<" shared_histories=48"
                                  <<" cache_mode="<<cache_mode<<" unique_native_containers="<<pool.loaded.size()<<" reused_container_calls="<<pool.hits
                                  <<" reused_container_span_bytes="<<pool.reused_bytes
-                                 <<" application_ahb_bytes="<<hardware_buffer_bytes({&target,&pre,&assistant,compact,mid_graph.get()})
+                                 <<" application_ahb_bytes="<<hardware_buffer_bytes({&target,&pre,&assistant,compact,mid_graph.get(),ring_graph.get()})
+                                 <<" ring_available="<<bool(ring)<<" absolute_w8_loaded="<<!ring_only
                                  <<" available_before_kib="<<available_before
                                  <<" available_loaded_kib="<<proc_kib("/proc/meminfo", "MemAvailable:")
                                  <<" process_pss_kib="<<proc_kib("/proc/self/smaps_rollup", "Pss:")<<std::endl;
-                        if (chat) chat_loop(package, replies, interactive, [&](const Request& r, GenerationObserver& observer,
+                        if (chat) chat_loop(package, replies, interactive, [&](Request& r, GenerationObserver& observer,
                                                                                 int prefilled, bool retain_history) {
+                            r.use_ring = ring.has_value();
                             return request(api,pre,target,assistant,features,r,compact,&observer,mid_graph.get(),
-                                           prefilled,retain_history);
+                                           prefilled,retain_history,ring ? &*ring : nullptr);
                         });
                         else for (const auto& r : requests) {
                             GenerationObserver* observer = nullptr;
@@ -450,7 +522,8 @@ int main(int argc,char** argv) {
                             ScoreWitness witness(r.label);
                             observer = &witness;
 #endif
-                            request(api,pre,target,assistant,features,r,compact,observer,mid_graph.get());
+                            request(api,pre,target,assistant,features,r,compact,observer,mid_graph.get(),
+                                    0,false,ring ? &*ring : nullptr);
                         }
                     };
                     auto with_mid = [&](Graph* compact) {
@@ -464,17 +537,38 @@ int main(int argc,char** argv) {
                             run_requests(compact);
                         }, &pool);
                     };
-                    if (short_graph)
-                        run_group(api,ctx,short_graph->plan,short_graph->fd,0,short_graph->plan.nodes.size(),
-                                  [&](auto* short_job) {
-                            short_graph->invocation = short_job;
-                            with_mid(short_graph.get());
+                    auto with_short = [&] {
+                        if (short_graph)
+                            run_group(api,ctx,short_graph->plan,short_graph->fd,0,short_graph->plan.nodes.size(),
+                                      [&](auto* short_job) {
+                                short_graph->invocation = short_job;
+                                with_mid(short_graph.get());
+                            }, &pool);
+                        else with_mid(nullptr);
+                    };
+                    if (ring_graph) {
+                        ring.emplace(api,ctx,*ring_graph,target,cache_mode);
+                        run_group(api,ctx,ring_graph->plan,ring_graph->fd,0,ring_graph->plan.nodes.size(),
+                                  [&](auto* ring_job) {
+                            ring_graph->invocation = ring_job;
+                            with_short();
                         }, &pool);
-                    else with_mid(nullptr);
+                    } else with_short();
                 }, &pool);
             }, &pool);
-        }, &pool);
+        };
+        if (ring_only) {
+            for (const auto& [name, id] : target.ports)
+                if (name.rfind("kv_cache_", 0) == 0) allocate(api,ctx,target.plan.edges.at(id),id,false);
+            run_with_anchor();
+        } else {
+            run_group(api,ctx,target.plan,target.fd,0,target.plan.nodes.size(),[&](auto* target_job){
+                target.invocation=target_job;
+                run_with_anchor();
+            }, &pool);
+        }
         pool.unload();
+        if (ring_graph) ring_graph->dispose(api,ctx);
         if (mid_graph) mid_graph->dispose(api,ctx);
         if (short_graph) short_graph->dispose(api,ctx);
         assistant.dispose(api,ctx);

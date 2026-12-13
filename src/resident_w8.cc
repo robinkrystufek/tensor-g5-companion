@@ -44,6 +44,7 @@ struct CommitTiming {
     int64_t activation_lock = 0, activation_copy = 0, activation_unlock = 0;
 };
 struct InvokeTiming { int64_t prepare_us = 0, submit_us = 0, fence_us = 0; };
+struct LocalCacheView { int slots = 0, origin = 0; };
 int64_t nanos(Clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
 }
@@ -72,6 +73,8 @@ struct Graph {
         if (fd < 0 || ports.size() != plan.in.size() + plan.out.size())
             throw std::runtime_error("incomplete packaged graph");
     }
+    Graph(const Graph&) = delete;
+    Graph& operator=(const Graph&) = delete;
     ~Graph() { close(fd); }
     Edge& get(const std::string& name) { return plan.edges.at(ports.at(name)); }
     int rank_candidates(RankTiming& timing) {
@@ -133,7 +136,7 @@ struct Graph {
         AHardwareBuffer_release(buffer);
         return buffer;
     }
-    void setup_cache(Api& a, ThrContext* ctx, const std::string& mode) {
+    void setup_cache(Api& a, ThrContext* ctx, const std::string& mode, bool history_only = false) {
         if (mode != "1" && mode != "rare" && mode != "output" && mode != "history")
             throw std::runtime_error("invalid cache mapping mode");
         std::vector<Edge*> history, output;
@@ -144,7 +147,7 @@ struct Graph {
         if (history.size() != 48 || output.size() != 49)
             throw std::runtime_error("unexpected packed cache ports");
         if (mode == "1" || mode == "history") history_arena = pack(a, ctx, history);
-        if (mode == "1" || mode == "output") output_arena = pack(a, ctx, output);
+        if (!history_only && (mode == "1" || mode == "output")) output_arena = pack(a, ctx, output);
         if (mode == "rare")
             for (auto* edge : history) edge->rare_cpu_access = true;
     }
@@ -319,7 +322,7 @@ struct Graph {
     }
     void commit(int position, int count, int capacity = kContext, int width = kWidth,
                 float* activation = nullptr, CommitTiming* timing = nullptr,
-                const Set* externally_committed = nullptr) {
+                const Set* externally_committed = nullptr, LocalCacheView local = {}) {
         if (count < 1 || count > width || position < 0 || position > capacity - count)
             throw std::runtime_error("invalid committed prefix");
         const auto plan_begin = Clock::now();
@@ -345,9 +348,13 @@ struct Graph {
             const auto port_begin = Clock::now();
             auto& old = plan.edges.at(id);
             auto& current = get("kv_slice_" + name.substr(9));
-            const size_t channels = old.size / capacity;
-            if (old.type != 9 || current.type != 9 || old.size % capacity || channels % 2 ||
-                current.size != channels * width) throw std::runtime_error("invalid signed ABI");
+            const size_t channels = current.size / width;
+            const bool compact = local.slots && old.size == channels * local.slots;
+            const int extent = compact ? local.slots : capacity;
+            const int slot = compact ? position - local.origin : position;
+            if (!channels || old.type != 9 || current.type != 9 || channels % 2 ||
+                current.size != channels * width || old.size != channels * extent ||
+                slot < 0 || slot > extent - count) throw std::runtime_error("invalid signed ABI");
             if (timing) timing->plan += nanos(port_begin);
             std::optional<Mapping> from, to;
             if (!arena_read)
@@ -362,12 +369,12 @@ struct Graph {
             if (name[9] == 'k') {
                 const size_t stride = channels / 2;
                 for (int h = 0; h < 2; ++h)
-                    memcpy(dst + (h * capacity + position) * stride,
+                    memcpy(dst + (h * extent + slot) * stride,
                            src + h * width * stride, count * stride);
                 if (timing) timing->key += nanos(copy_begin);
             } else {
                 for (size_t j = 0; j < channels; ++j)
-                    memcpy(dst + j * capacity + position, src + j * width, count);
+                    memcpy(dst + j * extent + slot, src + j * width, count);
                 if (timing) timing->value += nanos(copy_begin);
             }
         }
@@ -566,6 +573,7 @@ void log_cache_phases(const CommitTiming& phases, const InvokeTiming& invoke, in
 }
 
 #include "resident_short_bucket.h"
+#include "resident_ordered_ring.h"
 
 struct GenerationObserver {
     virtual void checkpoint() = 0;
@@ -585,22 +593,30 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
               int position, int token, int depth, int limit, const Set& stop,
               const ClusterHead* cluster = nullptr, int capacity = kContext, bool history_ready = false,
               ShortBucket* bucket = nullptr, GenerationObserver* observer = nullptr,
-              bool retain_history = false) {
+              bool retain_history = false, OrderedRing* ring = nullptr) {
     if (position < 1 || position >= capacity || token < 0 || token >= kVocab)
         throw std::runtime_error("invalid last prompt token");
     const bool full_output_budget = capacity != kContext || limit == capacity - position - 1;
     if (bucket && (!history_ready || capacity != ShortBucket::full_capacity))
         throw std::runtime_error("short bucket requires initialized 4096-capacity state");
+    if (ring && (!history_ready || bucket || capacity != OrderedRing::capacity))
+        throw std::runtime_error("ordered ring requires its initialized absolute anchor");
     if (!history_ready) {
         if (const char* prompt = std::getenv("FORGE_PREFILL_FILE"))
             prefill(api, full_target, support, prompt, position, token, capacity);
         else full_target.load(seed);
     }
     auto run_target = [&](int position, int width) -> Graph& {
+        if (ring) return ring->select(position, width);
         return bucket ? bucket->select(full_target, position, width) : full_target;
     };
     auto active_capacity = [&]() { return bucket ? bucket->capacity() : capacity; };
-    auto commit_target = [&](Graph& target, int position, int count, float* activation, CommitTiming* timing) {
+    auto commit_target = [&](Graph& target, int position, int width, int count, float* activation,
+                             CommitTiming* timing) {
+        if (ring) {
+            ring->commit(position, width, count, activation, timing);
+            return;
+        }
         target.commit(position, count, active_capacity(), kWidth, activation, timing);
         if (bucket) bucket->accepted(full_target, position, count);
     };
@@ -620,7 +636,7 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
     if (observer) observer->initial_logits(cold_target);
     std::vector<float> activation(kHidden), projected(kHidden);
     CommitTiming cold_commit;
-    commit_target(cold_target, position++, 1, activation.data(), cache_trace ? &cold_commit : nullptr);
+    commit_target(cold_target, position++, 1, 1, activation.data(), cache_trace ? &cold_commit : nullptr);
     int emitted = 1;
     if (observer) observer->generated({token});
     std::cout << "COLD token=" << token << " aux_us=" << cold_aux << " target_us=" << cold_wait
@@ -634,10 +650,15 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
         const auto begin = Clock::now();
         const int allowance = std::min(capacity - position, limit - emitted);
         const int available_rows = std::max(1, active_capacity() - position);
-        const int valid = adaptive ? 1 + policy.proposals(available_rows, allowance)
-                                   : depth < capacity - position ? depth + 1 : 1;
+        int valid = adaptive ? 1 + policy.proposals(available_rows, allowance)
+                             : depth < capacity - position ? depth + 1 : 1;
+        if (ring) {
+            const int desired = adaptive ? 1 + policy.proposals(kWidth, allowance) : depth + 1;
+            valid = std::min(desired, OrderedRing::available(position));
+            ring->note_split(position, desired, valid);
+        }
         auto& target = run_target(position, valid);
-        const auto draft_begin = bucket ? Clock::now() : begin;
+        const auto draft_begin = bucket || ring ? Clock::now() : begin;
         Ids proposals{token};
         int64_t draft_wait = 0;
         RankTiming draft_rank;
@@ -703,7 +724,7 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
         const auto commit_begin = Clock::now();
         const int retained = accepted + 1;
         CommitTiming commit_phases;
-        commit_target(target, position, retained, activation.data(), cache_trace ? &commit_phases : nullptr);
+        commit_target(target, position, valid, retained, activation.data(), cache_trace ? &commit_phases : nullptr);
         if (adaptive) policy.observe(valid - 1, accepted);
         const auto commit = micros(commit_begin);
         const auto all = micros(begin);
@@ -736,6 +757,8 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
               << '\n';
     const char* state_path = std::getenv("FORGE_STATE_DIR");
     if (bucket && (retain_history || state_path)) bucket->finish(full_target);
+    if (ring) ring->finish(retain_history || state_path,
+                           state_path != nullptr || std::getenv("FORGE_RING_WITNESS") != nullptr);
     if (state_path) full_target.dump(state_path);
     auto& target = full_target;
     if (std::getenv("FORGE_VALIDATE_TAIL")) {

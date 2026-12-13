@@ -1,4 +1,6 @@
 // Newline-delimited JSON text sessions use the package's original prompt template and tokenizer.
+#include <charconv>
+
 namespace {
 using Json = nlohmann::ordered_json;
 volatile std::sig_atomic_t chat_interrupted = 0;
@@ -76,9 +78,37 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
     if (!status.ok() || tokenizer.GetPieceSize() != kVocab || tokenizer.bos_id() != 2)
         throw std::runtime_error("incompatible SentencePiece model");
     Json history = Json::array();
+    std::vector<uint64_t> active_turn_ids;
+    uint64_t next_turn_id = 1, accepted_turns = 0, evicted_turns_total = 0;
     PromptPrefix prefix;
     const char* reuse_option = std::getenv("FORGE_CHAT_PREFIX_REUSE");
     const bool reuse_prefix = reuse_option && std::string(reuse_option) == "1";
+    const char* rolling_option = std::getenv("FORGE_CHAT_ROLLING");
+    const bool rolling = rolling_option && std::string(rolling_option) == "1";
+    size_t roll_headroom = 0;
+    if (const char* option = std::getenv("FORGE_CHAT_ROLL_HEADROOM"); rolling && option) {
+        const std::string_view value(option);
+        auto end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, roll_headroom);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || roll_headroom > kCapacity)
+            throw std::invalid_argument("FORGE_CHAT_ROLL_HEADROOM must be an integer from 0 to 4096");
+    }
+    auto encode = [&](const std::string& rendered, Ids& ids) {
+        ids.clear();
+        if (!tokenizer.Encode(rendered, &ids).ok())
+            throw std::invalid_argument("SentencePiece encoding failed");
+        ids.insert(ids.begin(), tokenizer.bos_id());
+    };
+    auto render = [&](const Json& messages, Ids& ids) {
+        litert::lm::PromptTemplateInput input;
+        input.messages = messages;
+        input.tools = Json::array();
+        input.extra_context = Json::object();
+        auto text = prompt.Apply(input);
+        if (!text.ok()) throw std::invalid_argument(text.status().ToString());
+        // The official runtime prepends numeric BOS after rendering.
+        encode(*text, ids);
+    };
 #ifdef FORGE_G5_SCORE_WITNESS
     const char* witness_root = std::getenv("FORGE_CHAT_WITNESS_DIR");
     int witness_index = 0;
@@ -116,6 +146,8 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
         req.label = "chat";
         req.evidence = "-";
         Json messages;
+        std::vector<uint64_t> turn_ids, evicted_turn_ids;
+        uint64_t staged_next_turn_id = next_turn_id;
         bool continuation = false, return_ids = false;
         try {
             Json q;
@@ -130,6 +162,9 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
             if (q.contains("close")) { emit({{"event","closed"}}); break; }
             if (q.contains("reset")) {
                 history = Json::array();
+                active_turn_ids.clear();
+                next_turn_id = 1;
+                accepted_turns = evicted_turns_total = 0;
                 prefix.clear();
                 emit({{"event","reset"}});
                 continue;
@@ -150,25 +185,33 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
             };
             if ((req.depth != 0 && req.depth != 3) || req.limit <= 0 || req.limit > kCapacity)
                 throw std::invalid_argument("depth must be 0 or 3 and max_tokens must be between 1 and 4096");
-            std::string rendered;
             continuation = q.contains("continue");
-            if (continuation) rendered = q.at("continue").get<std::string>();
+            if (continuation) encode(q.at("continue").get<std::string>(), req.ids);
             else {
                 messages = q.contains("messages") ? q.at("messages") : history;
                 if (q.contains("text")) messages.push_back({{"role","user"},{"content",q.at("text")}});
                 validate_messages(messages);
-                litert::lm::PromptTemplateInput input;
-                input.messages = messages;
-                input.tools = Json::array();
-                input.extra_context = Json::object();
-                // The official runtime prepends the numeric BOS after rendering.
-                auto text = prompt.Apply(input);
-                if (!text.ok()) throw std::invalid_argument(text.status().ToString());
-                rendered = std::move(*text);
+                render(messages, req.ids);
+                if (rolling) {
+                    const size_t first = messages.front().at("role") == "system" ? 1 : 0;
+                    const size_t complete = (messages.size() - first - 1) / 2;
+                    if (q.contains("messages")) {
+                        for (size_t i = 0; i < complete; ++i) turn_ids.push_back(staged_next_turn_id++);
+                    } else turn_ids = active_turn_ids;
+                    const size_t prompt_budget = kCapacity - req.limit;
+                    const size_t trim_budget = req.ids.size() > prompt_budget
+                        ? prompt_budget - std::min(prompt_budget, roll_headroom) : prompt_budget;
+                    while (req.ids.size() > trim_budget && messages.size() - first > 1) {
+                        evicted_turn_ids.push_back(turn_ids[evicted_turn_ids.size()]);
+                        auto oldest = messages.begin() + first;
+                        messages.erase(oldest, oldest + 2);
+                        render(messages, req.ids);
+                    }
+                    if (req.ids.size() > prompt_budget)
+                        throw std::invalid_argument("pinned system and active user prompt cannot fit with max_tokens reply budget");
+                    turn_ids.erase(turn_ids.begin(), turn_ids.begin() + evicted_turn_ids.size());
+                }
             }
-            status = tokenizer.Encode(rendered, &req.ids);
-            if (!status.ok()) throw std::invalid_argument("SentencePiece encoding failed");
-            req.ids.insert(req.ids.begin(),tokenizer.bos_id());
             if (req.ids.size() < 2 || req.ids.size() > kCapacity)
                 throw std::invalid_argument("prompt must contain between 2 and 4096 tokens including BOS");
         } catch (const std::exception& e) {
@@ -176,7 +219,11 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
             emit({{"event","error"},{"message",e.what()}});
             continue;
         }
-        const int reused = prefix.reusable(req.ids);
+        int reused = prefix.reusable(req.ids);
+        if (reuse_prefix && !evicted_turn_ids.empty()) {
+            reused = prefix.reuse_after_eviction(req.ids);
+            req.previous_committed = prefix.committed_rows();
+        }
         // Any hardware mutation can leave a partial turn if cancelled. Publish
         // the new prefix only after the request and text decoding succeed.
         prefix.clear();
@@ -208,11 +255,22 @@ template<class Run> void chat_loop(const Package& package, std::ostream& replies
         if (!continuation) {
             messages.push_back({{"role","assistant"},{"content",text}});
             history = std::move(messages);
+            if (rolling) {
+                turn_ids.push_back(staged_next_turn_id++);
+                active_turn_ids = std::move(turn_ids);
+                next_turn_id = staged_next_turn_id;
+                ++accepted_turns;
+                evicted_turns_total += evicted_turn_ids.size();
+            }
         }
         const bool capacity = generated.committed == kCapacity;
         Json result = {{"event","response"},{"text",text},{"prompt_tokens",req.ids.size()},
                        {"output_tokens",visible.size()},{"stop",stopped ? "eos" : capacity ? "context" : "limit"},
                        {"ttft_us",out.first_us},{"total_us",micros(out.start)},{"cached_prompt_tokens",reused}};
+        if (rolling && !continuation)
+            result["window"] = {{"accepted_turns",accepted_turns},{"active_turn_ids",active_turn_ids},
+                                {"evicted_turn_ids",evicted_turn_ids},{"evicted_turns_total",evicted_turns_total},
+                                {"reply_budget",req.limit}};
         if (return_ids) { result["prompt_ids"] = req.ids; result["token_ids"] = out.tokens; }
         if (out.score) result["next_logprobs"] = std::move(out.next);
         emit(result);
