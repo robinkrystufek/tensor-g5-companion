@@ -86,15 +86,7 @@ struct OrderedRing {
         // Graph::run waits for the invocation fence. The shifted view can
         // overlap another lane's evicted head, so rebind only between calls.
         for (const auto& owner : locals) {
-            auto& edge = graph.plan.edges.at(owner.id);
-            const auto id = edge_id(owner.id);
-            step = "rebind ordered local edge " + id + " at origin " + std::to_string(next);
-            CALL(api.thrInvocationContextDetachBuffer(graph.invocation, context, id.c_str(), edge.handle));
-            CALL(api.thrUnregisterBuffer(context, edge.handle));
-            edge.offset = next * owner.stripe;
-            CALL(api.thrRegisterBufferWithOffset(context, kThrBufferTypeAHardwareBuffer, edge.buffer,
-                                                 edge.offset, edge.size, &edge.handle));
-            CALL(api.thrInvocationContextAttachBuffer(graph.invocation, context, id.c_str(), edge.handle));
+            graph.rebind_view(api, context, owner.id, next * owner.stripe);
         }
         origin = next;
         return micros(begin);

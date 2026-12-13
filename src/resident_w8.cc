@@ -161,6 +161,16 @@ struct Graph {
             alias.insert(id);
         }
     }
+    void rebind_view(Api& api, ThrContext* context, int port, size_t offset) {
+        auto& edge = plan.edges.at(port);
+        const auto& id = edge_id(port);
+        CALL(api.thrInvocationContextDetachBuffer(invocation, context, id.c_str(), edge.handle));
+        CALL(api.thrUnregisterBuffer(context, edge.handle));
+        edge.offset = offset;
+        CALL(api.thrRegisterBufferWithOffset(context, kThrBufferTypeAHardwareBuffer, edge.buffer,
+                                             offset, edge.size, &edge.handle));
+        CALL(api.thrInvocationContextAttachBuffer(invocation, context, id.c_str(), edge.handle));
+    }
     void dispose(Api& a, ThrContext* ctx) {
         for (const auto& [id, edge] : plan.edges) if (edge.buffer && !alias.count(id)) {
             CALL(a.thrUnregisterBuffer(ctx, edge.handle));
@@ -322,7 +332,7 @@ struct Graph {
     }
     void commit(int position, int count, int capacity = kContext, int width = kWidth,
                 float* activation = nullptr, CommitTiming* timing = nullptr,
-                const Set* externally_committed = nullptr, LocalCacheView local = {}) {
+                const Set* externally_committed = nullptr, LocalCacheView local = {}, Graph* absolute_mirror = nullptr) {
         if (count < 1 || count > width || position < 0 || position > capacity - count)
             throw std::runtime_error("invalid committed prefix");
         const auto plan_begin = Clock::now();
@@ -366,17 +376,24 @@ struct Graph {
             const char* src = arena_read ? arena_read->data + current.offset : from->data;
             char* dst = arena_write ? arena_write->data + old.offset : to->data;
             const auto copy_begin = Clock::now();
-            if (name[9] == 'k') {
-                const size_t stride = channels / 2;
-                for (int h = 0; h < 2; ++h)
-                    memcpy(dst + (h * extent + slot) * stride,
-                           src + h * width * stride, count * stride);
-                if (timing) timing->key += nanos(copy_begin);
-            } else {
-                for (size_t j = 0; j < channels; ++j)
-                    memcpy(dst + j * extent + slot, src + j * width, count);
-                if (timing) timing->value += nanos(copy_begin);
+            auto store_rows = [&](char* dst, int extent, int slot) {
+                if (name[9] == 'k') {
+                    const size_t stride = channels / 2;
+                    for (int h = 0; h < 2; ++h)
+                        memcpy(dst + (h * extent + slot) * stride,
+                               src + h * width * stride, count * stride);
+                } else {
+                    for (size_t j = 0; j < channels; ++j)
+                        memcpy(dst + j * extent + slot, src + j * width, count);
+                }
+            };
+            store_rows(dst, extent, slot);
+            if (compact && absolute_mirror) {
+                auto& full = absolute_mirror->get(name);
+                Mapping mirror(full, true);
+                store_rows(mirror.data, capacity, position);
             }
+            if (timing) (name[9] == 'k' ? timing->key : timing->value) += nanos(copy_begin);
         }
         if (!activation) return;
         if (arena_read) {

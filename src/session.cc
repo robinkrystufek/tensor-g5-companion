@@ -161,6 +161,8 @@ struct Lookup {
     }
 };
 
+#include "p128_cache.h"
+
 struct Features {
     Lookup embed,ple;
     CpuModel aux,mtp;
@@ -213,11 +215,13 @@ struct Features {
         }
         const bool ring = graph.ports.count("cache_local_position_k") != 0;
         const int origin = ring ? OrderedRing::origin_at(pos) : 0;
-        if (ring && (capacity != OrderedRing::capacity || valid > OrderedRing::available(pos)))
+        const int local_slots = width == 128 ? P128Cache::slots : OrderedRing::slots;
+        const int block_limit = width == 128 ? width - pos % width : OrderedRing::available(pos);
+        if (ring && (capacity != OrderedRing::capacity || valid > block_limit || pos - origin + valid > local_slots))
             throw std::runtime_error("invalid ordered local target request");
         for (bool local:{true,false}) {
             const int base = local ? origin : 0;
-            const int extent = local && ring ? OrderedRing::slots : capacity;
+            const int extent = local && ring ? local_slots : capacity;
             auto& edge=graph.get(local?"mask_local":"mask_global");
             if(edge.size!=size_t(width)*extent*sizeof(float)) throw std::runtime_error("wrong mask shape");
             Mapping dest(edge,true);
@@ -228,7 +232,7 @@ struct Features {
                 const int first=local?std::max(0,absolute_last-511)-base:0;
                 // Consecutive absolute P128 blocks move both visible endpoints
                 // forward. Each row retains its old values outside the two deltas.
-                if (previous_mask_pos >= 0 && !ring && width == 128) {
+                if (previous_mask_pos >= 0 && (!ring || !local) && width == 128) {
                     const int old_last = previous_mask_pos + std::min(i, pos - previous_mask_pos - 1);
                     const int old_first = local ? std::max(0, old_last - 511) : 0;
                     std::fill(mask + old_first, mask + std::min(first, old_last + 1), kMasked);
@@ -337,7 +341,8 @@ void clear_discarded_rows(Graph& graph, int keep, int old_end) {
 #include "global_cache_probe.inc"
 
 int64_t prefill_prompt(Api& api, Graph& pre, Graph& decode, Features& features,
-                       const Request& req, int prefilled, int end, GenerationObserver* observer) {
+                       const Request& req, int prefilled, int end, GenerationObserver* observer,
+                       P128Cache* compact_prefill = nullptr) {
     const auto start=Clock::now();
     if (prefilled < 0 || prefilled > end || end > static_cast<int>(req.ids.size()) || end > kCapacity)
         throw std::runtime_error("invalid prefilled prompt length");
@@ -359,11 +364,14 @@ int64_t prefill_prompt(Api& api, Graph& pre, Graph& decode, Features& features,
         ids.resize(width,ids.back());
         return ids;
     };
+    if (width != 128) compact_prefill = nullptr;
+    if (compact_prefill && prefilled < end) compact_prefill->seed(prefilled);
     for (int pos = prefilled; pos < end;) {
         if (observer) observer->checkpoint();
         int valid=std::min(width-pos%width,end-pos);
         auto ids=block_ids(pos,valid);
         auto a=Clock::now();
+        if (compact_prefill) compact_prefill->rebind(pos);
         features.target(prefill,pos,ids,valid,kCapacity,staged_at == pos ? &staged : nullptr, previous_mask_pos);
         aux+=micros(a);
         const int next = pos+valid;
@@ -390,14 +398,17 @@ int64_t prefill_prompt(Api& api, Graph& pre, Graph& decode, Features& features,
             native_wait+=prefill.run(api);
         }
         auto b=Clock::now();
-        prefill.commit(pos,valid,kCapacity,width);
+        if (compact_prefill)
+            prefill.commit(pos, valid, kCapacity, width, nullptr, nullptr, nullptr,
+                           {P128Cache::slots, compact_prefill->origin}, &decode);
+        else prefill.commit(pos,valid,kCapacity,width);
         commit+=micros(b);
         if (delta_mask) previous_mask_pos = pos;
         pos+=valid;
     }
     auto prepared=micros(start);
     std::cout<<"PREFILL label="<<req.label<<" rows="<<end<<" width="<<width<<" reused_rows="<<prefilled
-             <<" native_us="<<native_wait
+             <<" local_slots="<<(compact_prefill ? P128Cache::slots : kCapacity)<<" native_us="<<native_wait
              <<" staged_blocks="<<staged_blocks<<" staged_us="<<overlap_us
              <<" aux_us="<<aux<<" commit_us="<<commit<<" total_us="<<prepared<<'\n';
     return prepared;
@@ -405,12 +416,13 @@ int64_t prefill_prompt(Api& api, Graph& pre, Graph& decode, Features& features,
 
 GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Features& features,const Request& req,
                       Graph* short_graph, GenerationObserver* observer = nullptr, Graph* mid_graph = nullptr,
-                      int prefilled = 0, bool retain_history = false, OrderedRing* ring = nullptr) {
+                      int prefilled = 0, bool retain_history = false, OrderedRing* ring = nullptr,
+                      P128Cache* compact_prefill = nullptr) {
     if (req.use_ring && !ring) throw std::invalid_argument("ordered ring sidecar is unavailable");
     if (!decode.invocation && (!req.use_ring || req.prefill_width != 128))
         throw std::invalid_argument("ring-only resident requires the ring route with P128 prefill");
     int end=static_cast<int>(req.ids.size())-1;
-    const auto prepared = prefill_prompt(api, pre, decode, features, req, prefilled, end, observer);
+    const auto prepared = prefill_prompt(api, pre, decode, features, req, prefilled, end, observer, compact_prefill);
     if (!observer && !req.use_ring && std::getenv("FORGE_PROBE_GLOBAL_UINT4")) {
         global_probe(api, decode, features, end, req.ids.back());
         return {end, req.ids.back()};
@@ -518,7 +530,10 @@ int main(int argc,char** argv) {
         const char* ring_mode = std::getenv("FORGE_RING_W8_ONLY");
         const bool ring_only = packaged_ring || (ring_mode && std::string(ring_mode) == "1");
         Graph target=native(package,"prefill_decode",packaged_ring ? "ring_absolute_anchor_4096" : "verify_cache_4096");
-        Graph pre=native(package,"prefill_decode","prefill_128_cache_4096");
+        const char* prefill_sidecar = std::getenv("FORGE_P128_GRAPH");
+        Graph pre = prefill_sidecar && *prefill_sidecar ? Graph(prefill_sidecar) :
+                    native(package,"prefill_decode","prefill_128_cache_4096");
+        const bool use_compact_prefill = pre.ports.count("cache_local_position_k") != 0;
         Graph assistant=native(package,"mtp_drafter","");
         std::unique_ptr<Graph> ring_graph;
         if (const char* sidecar = std::getenv("FORGE_RING_W8_GRAPH"); sidecar && *sidecar) {
@@ -565,7 +580,10 @@ int main(int argc,char** argv) {
         }
         ProgramPool pool{api,ctx};
         auto run_with_anchor = [&] {
-            pre.share(target);
+            std::optional<P128Cache> local_prefill;
+            if (use_compact_prefill) local_prefill.emplace(api, ctx, pre, target);
+            else pre.share(target);
+            auto* p128 = local_prefill ? &*local_prefill : nullptr;
             run_group(api,ctx,pre.plan,pre.fd,0,pre.plan.nodes.size(),[&](auto* pre_job){
                 pre.invocation=pre_job;
                 add_write_only(pre,target);
@@ -586,10 +604,10 @@ int main(int argc,char** argv) {
                                                                                 int prefilled, bool retain_history) {
                             r.use_ring = ring.has_value();
                             return request(api,pre,target,assistant,features,r,compact,&observer,mid_graph.get(),
-                                           prefilled,retain_history,ring ? &*ring : nullptr);
+                                           prefilled,retain_history,ring ? &*ring : nullptr,p128);
                         }, [&](const Request& r, GenerationObserver& observer, int prefilled) {
                             prefill_prompt(api, pre, target, features, r, prefilled,
-                                           static_cast<int>(r.ids.size()), &observer);
+                                           static_cast<int>(r.ids.size()), &observer, p128);
                         });
                         else for (const auto& r : requests) {
                             GenerationObserver* observer = nullptr;
@@ -598,7 +616,7 @@ int main(int argc,char** argv) {
                             observer = &witness;
 #endif
                             request(api,pre,target,assistant,features,r,compact,observer,mid_graph.get(),
-                                    0,false,ring ? &*ring : nullptr);
+                                    0,false,ring ? &*ring : nullptr,p128);
                         }
                     };
                     auto with_mid = [&](Graph* compact) {
