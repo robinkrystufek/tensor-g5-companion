@@ -1,12 +1,14 @@
 # Source and dependency provenance
 
-The continuous-chat executor corresponds to [Forge-GM-lab 093aa0e8](https://github.com/robinkrystufek/Forge-GM-lab/commit/093aa0e83c373c698ce25bdd8747f48eb31ca2f7). The exported files match the Lab source after normalizing line endings, with relative include paths flattened into `src/`. The [export utility](https://github.com/robinkrystufek/Forge-GM-lab/blob/093aa0e83c373c698ce25bdd8747f48eb31ca2f7/experiments/g5_pipeline/recovered_runtime/export_companion_sources.py) reconstructs this source tree from Git. The ordering, P128 prefill, dense assistant and tokenizer come from the caller-supplied Google-weight package. Keep the JNI checkout at the version pinned by `build.sh`.
+The Pixel-qualified executable was built from companion revision [`05706ea2ecd77475c441336c3e1c762e39463f7d`](https://github.com/robinkrystufek/tensor-g5-companion/tree/05706ea2ecd77475c441336c3e1c762e39463f7d). The C++ sources and build script are identical at the release tag. Four compact local prefill programs use signed 640-slot views. The 4,096-slot absolute history remains available for decoding, prefix reuse and eviction replay. The model repository documents the measurements and attribution for the weights, tokenizer and assistant. [Model repository](https://huggingface.co/robinkrystufek/forge-e4b-tpu).
 
-- Executor, chat frontend, and verified installer derive from the private [Forge-GM-lab PR #110 source](https://github.com/robinkrystufek/Forge-GM-lab/tree/54c98f28f0b4c44ca69c687045fe869f0ce088fb/experiments/g5_pipeline). The C++ files were moved into one source directory and their relative includes updated.
-- The adjacent LiteRT-LM checkout retains upstream Apache 2.0 terms and notices. Its [upstream source and license](https://github.com/google-ai-edge/LiteRT-LM/tree/v0.20.2) are separate from this companion.
-- The Android arm64 constraint provider and Dawn are provisioned from the pinned upstream release. Build outputs use the locally built JNI library. Native Tensor functions execute against the installed device runtime.
-- The locally provisioned compact Tensor G5 model derives from Google's Gemma 4 E4B IT weights, tokenizer and assistant. Model use and redistribution are subject to the applicable model licenses and Tensor SDK terms.
+| Input | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `gemma-4-E4B-it-INT8-PLE-G5.litertlm` | 4,618,505,088 | `12fd85b14577fd3648ce2a2ee93c5d62acb44dc90b9584b028ab993970625efb` |
+| `gemma-g5` | 609,064 | `2ca52e3d7ba70c7c331d28ba54c30e309a7ccfbbb96bf76b238c2defada371d5` |
+| `liblitertlm_jni.so` | 59,864,960 | `234c0c83295f1b9236ebd8e9e33de726b4dda4d30ab83756115cdbe527e877d3` |
+| `libGemmaModelConstraintProvider.so` | 19,415,656 | `c7c7188b831ae75fcc7ec6fe613118365b311995805423a4ca265372f07f4783` |
 
-The signed suffix-only route migration comes from [cfa20770](https://github.com/robinkrystufek/Forge-GM-lab/commit/cfa207703f233d1389029a1c316a915f97c0fa7e). The optional persistent prefix comes from [8f340eb8](https://github.com/robinkrystufek/Forge-GM-lab/commit/8f340eb8c26a61b0d2e5f68b939c340c244e1bcb). The public-input smoke fixture is adapted from that PR's [exact parity panel](https://github.com/robinkrystufek/Forge-GM-lab/blob/5df143056be387f41b9254899c3fd95e1e6eae6b/docs/research/pr110-envelope/PERSISTENT-PREFIX.md).
+The separately built JNI library uses the LiteRT-LM project's Apache 2.0 license. Its source and dependency provenance accompany its [JNI release](https://github.com/robinkrystufek/litert-lm-tensor-g5/releases/tag/v0.20.2-g5.1). Google supplies the arm64 constraint provider at [the pinned upstream revision](https://github.com/google-ai-edge/LiteRT-LM/tree/5a1cfa11ddc9c46c81a9641224ab4204c1ae8f83/prebuilt/android_arm64). The phone supplies the Tensor runtime.
 
-The four-cut compact prefill executor is exported from [Forge-GM-lab 4cda7d13](https://github.com/robinkrystufek/Forge-GM-lab/commit/4cda7d13). Local prefill rows use signed 640-slot views. The 4,096-slot absolute anchor retains the committed history for decode, prefix reuse and eviction replay.
+The companion executor and host tools are original companion-project code. This release adds no license grant for that code. The adjacent JNI and upstream dependencies retain their own licenses.

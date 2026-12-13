@@ -18,10 +18,7 @@ def digest(path):
         return hashlib.file_digest(f,"sha256").hexdigest()
 
 
-def install(model, bundle, adb, serial, ordered_kv=None):
-    def device(*args):
-        return subprocess.run([adb,"-s",serial,*args],capture_output=True,text=True,check=True).stdout.strip()
-
+def verify_bundle(model, bundle, ordered_kv=None):
     manifest = json.loads((bundle/"manifest.json").read_text(encoding="utf-8-sig"))
     files = {"model.litertlm": model}
     for name in ("gemma-g5","liblitertlm_jni.so","libGemmaModelConstraintProvider.so"):
@@ -38,6 +35,16 @@ def install(model, bundle, adb, serial, ordered_kv=None):
     for name,path in files.items():
         if path.stat().st_size != identity[name]["bytes"] or digest(path) != identity[name]["sha256"]:
             raise ValueError(f"Local file does not match release manifest: {name}")
+    return files, identity
+
+
+def install(model, bundle, adb, serial, ordered_kv=None):
+    def device(*args):
+        return subprocess.run(
+            [adb, "-s", serial, *args], capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    files, identity = verify_bundle(model, bundle, ordered_kv)
     soc = device("shell","getprop","ro.soc.model")
     abi = device("shell","getprop","ro.product.cpu.abi")
     sdk = int(device("shell","getprop","ro.build.version.sdk"))
