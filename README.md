@@ -54,7 +54,7 @@ The ordered-ring variant uses a chronological 576-slot local cache for decoding 
 model=/path/to/gemma-e4b-p640-ring-dense.litertlm
 python3 prepare_bundle.py out "$model" --model-sha256 12fd85b14577fd3648ce2a2ee93c5d62acb44dc90b9584b028ab993970625efb
 device_dir=$(python3 install_android.py "$model" --bundle out --serial "$serial")
-adb -s "$serial" shell -T "cd '$device_dir' && LD_LIBRARY_PATH=. FORGE_CHAT_ROLLING=1 FORGE_CHAT_PREFIX_REUSE=1 ./gemma-g5 model.litertlm --chat"
+adb -s "$serial" shell -T "cd '$device_dir' && LD_LIBRARY_PATH=. FORGE_CHAT_ROLLING=1 FORGE_CHAT_PREFIX_REUSE=1 FORGE_PREFILL_LOOKAHEAD=1 ./gemma-g5 model.litertlm --chat"
 ```
 
 Wait for `ready`, send one JSON object per line, and wait for `response` before each follow-up. Send the system message once.
