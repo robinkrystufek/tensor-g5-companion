@@ -3,8 +3,10 @@
 #include "warm_runner.cc"
 #undef main
 #include "resident_greedy.h"
+#include "resident_sampling.h"
 #include "resident_cluster_head.h"
 #include "tensorflow/lite/c/c_api.h"
+#include <array>
 #include <iomanip>
 #include <optional>
 
@@ -300,6 +302,30 @@ struct Graph {
     Ids rank(int width) {
         RankTiming diagnostic;
         return rank(width, false, diagnostic);
+    }
+    template <typename Consumer>
+    void visit_distributions(int width, RankTiming& timing, Consumer consume) {
+        auto& edge = get("logits");
+        if (width < 1 || width > kWidth || edge.type != 0 ||
+            edge.size < static_cast<size_t>(width) * kVocab * sizeof(float))
+            throw std::runtime_error("wrong sampling logit shape");
+        const auto map_begin = Clock::now();
+        Clock::time_point unmap_begin;
+        {
+            Mapping map(edge, false);
+            timing.map_us += micros(map_begin);
+            const auto* values = reinterpret_cast<const float*>(map.data);
+            consume([&](int row, const forge_g5::SamplingParams& params, forge_g5::Distribution& out) {
+                if (row < 0 || row >= width) throw std::runtime_error("requested sampling row out of bounds");
+                const auto scan_begin = Clock::now();
+                forge_g5::sampling_distribution(values + static_cast<size_t>(row) * kVocab,
+                                                kVocab, params, out);
+                timing.scan_us += micros(scan_begin);
+                ++timing.rows;
+            });
+            unmap_begin = Clock::now();
+        }
+        timing.map_us += micros(unmap_begin);
     }
     void log_proposal_scores(int position, const Ids& proposals, int valid, int accepted, int target) {
         if (accepted + 1 >= valid) return;
@@ -629,12 +655,28 @@ struct GenerationEnd {
     int pending;
 };
 
-template <class Features>
+void trace_distribution(const char* source, int position, int width, int row,
+                        const forge_g5::Distribution& distribution) {
+    const auto precision = std::cout.precision();
+    std::cout << "DISTRIBUTION source=" << source << " physical=" << position
+              << " width=" << width << " row=" << row << " candidates=";
+    const char* separator = "";
+    std::cout << std::setprecision(17);
+    for (const auto& item : distribution) {
+        std::cout << separator << item.id << ':' << item.logit << ':' << item.mass;
+        separator = ",";
+    }
+    std::cout << '\n';
+    std::cout.precision(precision);
+}
+
+template <bool Sample = false, class Features>
 GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features& support, const std::string& seed,
               int position, int token, int depth, int limit, const Set& stop,
               const ClusterHead* cluster = nullptr, int capacity = kContext, bool history_ready = false,
               ShortBucket* bucket = nullptr, GenerationObserver* observer = nullptr,
-              bool retain_history = false, OrderedRing* ring = nullptr, const Ids* prompt = nullptr) {
+              bool retain_history = false, OrderedRing* ring = nullptr, const Ids* prompt = nullptr,
+              forge_g5::SamplingRequest* sampling = nullptr) {
     if (position < 1 || position >= capacity || token < 0 || token >= kVocab)
         throw std::runtime_error("invalid last prompt token");
     const bool full_output_budget = capacity != kContext || limit == capacity - position - 1;
@@ -672,8 +714,23 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
     const char* option = std::getenv("FORGE_GREEDY_VECTOR");
     const bool fast = option && std::string(option) == "1";
     const bool proposal_scores = std::getenv("FORGE_PROPOSAL_SCORES") != nullptr;
+    const bool sampling_trace = Sample && std::getenv("FORGE_SAMPLING_TRACE") != nullptr;
     RankTiming cold_rank;
-    token = cold_target.rank(1, fast, cold_rank).front();
+    struct SamplingScratch {
+        forge_g5::Distribution target;
+        std::array<forge_g5::Distribution, kWidth - 1> assistant;
+    };
+    std::optional<SamplingScratch> scratch;
+    if constexpr (Sample) {
+        scratch.emplace();
+        cold_target.visit_distributions(1, cold_rank, [&](const auto& row_distribution) {
+            row_distribution(0, sampling->target, scratch->target);
+            if (sampling_trace) trace_distribution("target", position, 1, 0, scratch->target);
+            token = forge_g5::draw_token(scratch->target, sampling->streams.target);
+        });
+    } else {
+        token = cold_target.rank(1, fast, cold_rank).front();
+    }
     if (observer) observer->initial_logits(cold_target);
     std::vector<float> activation(kHidden), projected(kHidden);
     CommitTiming cold_commit;
@@ -686,7 +743,10 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
     if (cache_trace) log_cache_phases(cold_commit, cold_invoke, position - 1, activation);
     const bool adaptive = depth == kAdaptiveDraftDepth;
     const char* lookup = std::getenv("FORGE_RING_LOOKUP_TAIL");
-    const bool extend_dense = ring && prompt && depth == 3 && lookup && std::strcmp(lookup, "1") == 0;
+    const bool extend_dense = !Sample && ring && prompt && depth == 3 && lookup &&
+                              std::strcmp(lookup, "1") == 0;
+    const bool probabilistic = Sample && depth != 0 &&
+        sampling->strategy == forge_g5::SamplingStrategy::probabilistic;
     Ids history;
     if (extend_dense) {
         history = *prompt;
@@ -701,10 +761,12 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
         int valid = adaptive ? 1 + policy.proposals(available_rows, allowance)
                              : depth < capacity - position ? depth + 1 : 1;
         if (ring) {
-            const int desired = adaptive ? 1 + policy.proposals(kWidth, allowance) : depth + 1;
+            int desired = adaptive ? 1 + policy.proposals(kWidth, allowance) : depth + 1;
+            if constexpr (Sample) desired = std::min(desired, allowance);
             valid = std::min(desired, OrderedRing::available(position));
             ring->note_split(position, desired, valid);
         }
+        if constexpr (Sample) valid = std::min(valid, allowance);
         auto& target = run_target(position, valid);
         const auto draft_begin = bucket || ring ? Clock::now() : begin;
         Ids proposals{token};
@@ -716,7 +778,19 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
             for (int i = 1; i < valid; ++i) {
                 support.assistant_embed(assistant, proposals.back(), projected);
                 draft_wait += assistant.run(api);
-                if (cluster) {
+                if (probabilistic) {
+                    auto& distribution = scratch->assistant[i - 1];
+                    assistant.visit_distributions(1, draft_rank, [&](const auto& row_distribution) {
+                        row_distribution(0, sampling->assistant, distribution);
+                    });
+                    if (sampling_trace) trace_distribution("assistant", position, valid, i - 1, distribution);
+                    proposals.push_back(forge_g5::draw_token(distribution, sampling->streams.assistant));
+                    forge_g5::order_by_token(distribution);
+                    if (stop.count(proposals.back())) {
+                        valid = i + 1;
+                        break;
+                    }
+                } else if (cluster) {
                     ClusterHead::Hidden hidden;
                     const auto map_start = Clock::now();
                     auto& edge = assistant.get("head_input");
@@ -767,7 +841,38 @@ GenerationEnd generate(Api& api, Graph& full_target, Graph& assistant, Features&
             }
             output.push_back(prediction);
         };
-        if (fast) {
+        if constexpr (Sample) {
+            target.visit_distributions(valid, target_rank, [&](const auto& read_distribution) {
+                auto& p = scratch->target;
+                auto& rng = sampling->streams.target;
+                const auto row_distribution = [&](int row) {
+                    read_distribution(row, sampling->target, p);
+                    if (sampling_trace) trace_distribution("target", position, valid, row, p);
+                };
+                if (!probabilistic) {
+                    accept([&](int row) {
+                        row_distribution(row);
+                        return forge_g5::draw_token(p, rng);
+                    });
+                    return;
+                }
+                for (; accepted + 1 < valid; ++accepted) {
+                    row_distribution(accepted);
+                    const auto& q = scratch->assistant[accepted];
+                    const int proposal = proposals[accepted + 1];
+                    if (!forge_g5::accept_proposal(p, q, proposal, rng)) {
+                        output.push_back(forge_g5::draw_residual(p, q, rng));
+                        return;
+                    }
+                    output.push_back(proposal);
+                    // The stop token is emitted but remains pending, just like a
+                    // stop selected as a correction or as a bonus.
+                    if (stop.count(proposal)) return;
+                }
+                row_distribution(accepted);
+                output.push_back(forge_g5::draw_token(p, rng));
+            });
+        } else if (fast) {
             target.visit_ranks(valid, true, target_rank, accept);
         } else {
             const auto predicted = target.rank(valid, false, target_rank);

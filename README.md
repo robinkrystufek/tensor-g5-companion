@@ -1,10 +1,10 @@
 # Tensor G5 companion
 
-Run the compact Gemma 4 E4B IT text model on an Android arm64 phone with Google Tensor G5. The companion executes the model's ahead-of-time compiled graphs through the device's Tensor runtime. It supports ordinary greedy decoding, greedy decoding with the original dense assistant, and rolling conversations with a 4,096-token working context.
+Run the compact Gemma 4 E4B IT text model on an Android arm64 phone with Google Tensor G5. The companion executes the model's ahead-of-time compiled graphs through the device's Tensor runtime. It supports greedy and sampled generation with MTP off or on, and rolling conversations with a 4,096-token working context.
 
 ## Smoke test
 
-Use Python 3.11 or newer, Android platform-tools (`adb`), and a Tensor G5 phone running Android API 35 or newer. Enable USB debugging and authorize your host. Get the device serial with `adb devices`. Download `gemma-4-E4B-it-INT8-PLE-G5.litertlm` from the [model repository](https://huggingface.co/robinkrystufek/forge-e4b-tpu). Allow roughly 4.7 GB of free space on the phone for a first install.
+Use Python 3.11 or newer, Android platform-tools (`adb`), and a Tensor G5 phone running Android API 35 or newer. Enable USB debugging and authorize your host. Get the device serial with `adb devices`. Download `gemma-4-E4B-it-INT8-PLE-G5.litertlm` from the [model repository](https://huggingface.co/robinkrystufek/gemma-4-E4B-it-INT8-PLE-G5). Allow roughly 4.7 GB of free space on the phone for a first install.
 
 With GitHub CLI signed in with access to both runtime repositories (`gh auth login`), run from any directory:
 
@@ -37,6 +37,20 @@ python3 browser_chat.py "$device_dir" --serial "$serial"
 ```
 
 Open the loopback address printed in the terminal. The browser client can stream replies, change the decode mode, and export or resume JSON transcripts.
+
+## Sampling on Tensor G5
+
+Build the modified companion from source and send a `sampling` object over [the JSON chat protocol](CHAT.md#sampling). Use `depth: 0` for ordinary sampling or `depth: 3` for Strategy B with fixed-three MTP. The stock LiteRT-LM v0.20.2 Tensor G5 path supports sampling with MTP off. Its MTP mode supports greedy decoding.
+
+On Pixel 10 Pro, Strategy B completed all nine published fresh-prompt requests using temperature 1.0, top-p 0.95 and top-k 6 for both target and assistant. The model package and its compiled programs were unchanged.
+
+| Prompt | Median native decode (tok/s) | Median TTFT (s) | Median visible tokens |
+| --- | ---: | ---: | ---: |
+| Logic | 15.02 | 0.470 | 254 |
+| Thermodynamics | 12.60 | 0.424 | 180 |
+| Prose | 10.71 | 0.422 | 158 |
+
+The panel used three fresh replies per prompt, a 1,024-token limit and 15-second rests. Android reported thermal status 0. [Published prompt fixture and timing definitions](https://huggingface.co/robinkrystufek/gemma-4-E4B-it-INT8-PLE-G5/blob/d2ff9172d4863e33abec4b6ef8523db787255886/TEST_RESULTS.md#fresh-logic-thermodynamics-and-prose)
 
 ## Build from source
 

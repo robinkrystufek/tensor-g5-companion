@@ -66,6 +66,44 @@ void validate_messages(const Json& messages) {
     if (expect_user) throw std::invalid_argument("the last message must be from the user");
 }
 
+forge_g5::SamplingParams parse_sampling_params(const Json& options, forge_g5::SamplingParams defaults) {
+    if (!options.is_object()) throw std::invalid_argument("sampling parameters must be an object");
+    if (options.contains("temperature")) {
+        const auto& value = options.at("temperature");
+        if (!value.is_number() || value < 0 || value > std::numeric_limits<float>::max())
+            throw std::invalid_argument("temperature must be a finite nonnegative number");
+        defaults.temperature = value.get<float>();
+    }
+    if (options.contains("top_k")) {
+        const auto& value = options.at("top_k");
+        if (!value.is_number_integer() || value.get<double>() < 0 || value.get<double>() > kVocab)
+            throw std::invalid_argument("top_k must be an integer between 0 and 262144");
+        defaults.top_k = value.get<int>();
+    }
+    if (options.contains("top_p")) defaults.top_p = options.at("top_p").get<double>();
+    defaults.validate(kVocab);
+    return defaults;
+}
+
+forge_g5::SamplingRequest parse_sampling(const Json& options, forge_g5::SamplingStreams streams) {
+    forge_g5::SamplingRequest sampling;
+    sampling.target = parse_sampling_params(options, sampling.target);
+    sampling.assistant = sampling.target;
+    if (options.contains("assistant"))
+        sampling.assistant = parse_sampling_params(options.at("assistant"), sampling.assistant);
+    const auto strategy = options.value("strategy", std::string("probabilistic"));
+    if (strategy == "greedy_assistant") sampling.strategy = forge_g5::SamplingStrategy::greedy_assistant;
+    else if (strategy != "probabilistic") throw std::invalid_argument("unknown sampling strategy");
+    if (options.contains("seed")) {
+        const auto& seed = options.at("seed");
+        if (!seed.is_number_integer() || (!seed.is_number_unsigned() && seed.get<int64_t>() < 0))
+            throw std::invalid_argument("seed must be an unsigned 64-bit integer");
+        streams = forge_g5::SamplingStreams(seed.get<uint64_t>());
+    }
+    sampling.streams = streams;
+    return sampling;
+}
+
 template<class Run, class Prepare> void chat_loop(
     const Package& package, std::ostream& replies, bool interactive, Run run, Prepare prepare) {
     const auto& meta = package.parts.at("metadata");
@@ -82,6 +120,7 @@ template<class Run, class Prepare> void chat_loop(
     std::vector<uint64_t> active_turn_ids;
     uint64_t next_turn_id = 1, accepted_turns = 0, evicted_turns_total = 0;
     PromptPrefix prefix;
+    forge_g5::SamplingStreams sampling_streams;
     Ids prepared_ids;
     size_t prepared_evictions = 0;
     const char* reuse_option = std::getenv("FORGE_CHAT_PREFIX_REUSE");
@@ -171,6 +210,7 @@ template<class Run, class Prepare> void chat_loop(
                 accepted_turns = evicted_turns_total = 0;
                 prefix.clear();
                 prepared_ids.clear();
+                sampling_streams = forge_g5::SamplingStreams();
                 emit({{"event","reset"}});
                 continue;
             }
@@ -218,7 +258,11 @@ template<class Run, class Prepare> void chat_loop(
                 emit({{"event","prepared"},{"cached_prompt_tokens",prepared_ids.size()},{"prefill_us",micros(start)}});
                 continue;
             }
-            req.depth = q.value("depth",3);
+            if (q.contains("sampling")) req.sampling = parse_sampling(q.at("sampling"), sampling_streams);
+            if (req.sampling && q.contains("depth") && q.at("depth") == "adaptive")
+                req.depth = kAdaptiveDraftDepth;
+            else
+                req.depth = q.value("depth",3);
             req.limit = q.value("max_tokens",512);
             return_ids = q.value("return_ids",false);
             out.score = q.value("score",false);
@@ -232,8 +276,11 @@ template<class Run, class Prepare> void chat_loop(
                 auto decoded = tokenizer.Decode(Ids(tokens.begin(),tokens.begin()+count), &text);
                 if (decoded.ok()) emit({{"event","partial"},{"text",text}});
             };
-            if ((req.depth != 0 && req.depth != 3) || req.limit <= 0 || req.limit > kCapacity)
-                throw std::invalid_argument("depth must be 0 or 3 and max_tokens must be between 1 and 4096");
+            if (req.depth != 0 && req.depth != 3 &&
+                !(req.sampling && (req.depth == 1 || req.depth == 7 || req.depth == kAdaptiveDraftDepth)))
+                throw std::invalid_argument("depth must be 0 or 3, or 1, 7 or adaptive with sampling");
+            if (req.limit <= 0 || req.limit > kCapacity)
+                throw std::invalid_argument("max_tokens must be between 1 and 4096");
             continuation = q.contains("continue");
             text_followup = q.contains("text");
             if (continuation) encode(q.at("continue").get<std::string>(), req.ids);
@@ -313,6 +360,7 @@ template<class Run, class Prepare> void chat_loop(
         status = tokenizer.Decode(visible,&text);
         if (!status.ok()) throw std::runtime_error("SentencePiece decoding failed");
         if (reuse_prefix) prefix.publish(req.ids, out.tokens, generated.committed, generated.pending);
+        if (req.sampling) sampling_streams = req.sampling->streams;
         if (!continuation) {
             messages.push_back({{"role","assistant"},{"content",text}});
             history = std::move(messages);

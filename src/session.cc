@@ -14,6 +14,7 @@
 #include <sstream>
 #include <csignal>
 #include <numeric>
+#include <type_traits>
 #include "runtime/components/prompt_template.h"
 #include "runtime/proto/llm_metadata.pb.h"
 #include "sentencepiece_processor.h"
@@ -317,6 +318,7 @@ struct Request : RequestOptions {
     Ids ids;
     int previous_committed = 0;
     bool prepared_prefix = false;
+    std::optional<forge_g5::SamplingRequest> sampling;
 };
 
 // Keep the leading causal prefix in the absolute prefill anchor. Discarded
@@ -414,7 +416,7 @@ int64_t prefill_prompt(Api& api, Graph& pre, Graph& decode, Features& features,
     return prepared;
 }
 
-GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Features& features,const Request& req,
+GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Features& features,Request& req,
                       Graph* short_graph, GenerationObserver* observer = nullptr, Graph* mid_graph = nullptr,
                       int prefilled = 0, bool retain_history = false, OrderedRing* ring = nullptr,
                       P128Cache* compact_prefill = nullptr) {
@@ -451,9 +453,16 @@ GenerationEnd request(Api& api,Graph& pre,Graph& decode,Graph& assistant,Feature
     } else {
         std::cout << "ROUTE label=" << req.label << " route=full capacity=" << kCapacity << " setup_us=0\n";
     }
-    const auto generated = generate(api,decode,assistant,features,"",end,req.ids.back(),req.depth,req.limit,
-                                    {1,50,106},nullptr,kCapacity,true,bucket ? &*bucket : nullptr,
-                                    observer,retain_history,active_ring,&req.ids);
+    // Select the decode loop once. The greedy instantiation can discard all
+    // stochastic state and branching when compiled.
+    const auto decode_request = [&](auto sampled) {
+        return generate<decltype(sampled)::value>(
+            api, decode, assistant, features, "", end, req.ids.back(), req.depth, req.limit,
+            {1,50,106}, nullptr, kCapacity, true, bucket ? &*bucket : nullptr, observer,
+            retain_history, active_ring, &req.ids, sampled ? &*req.sampling : nullptr);
+    };
+    const auto generated = req.sampling && !req.sampling->target.deterministic()
+        ? decode_request(std::true_type{}) : decode_request(std::false_type{});
     auto decoded=micros(decode_begin);
     struct rusage usage{};
     getrusage(RUSAGE_SELF,&usage);
@@ -609,7 +618,7 @@ int main(int argc,char** argv) {
                             prefill_prompt(api, pre, target, features, r, prefilled,
                                            static_cast<int>(r.ids.size()), &observer, p128);
                         });
-                        else for (const auto& r : requests) {
+                        else for (auto& r : requests) {
                             GenerationObserver* observer = nullptr;
 #ifdef FORGE_G5_SCORE_WITNESS
                             ScoreWitness witness(r.label);
